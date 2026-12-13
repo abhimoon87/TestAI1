@@ -6,7 +6,6 @@ Layout: [icon rail] [nav sidebar + scan controls] [main: hero, stats, results] [
 
 Usage:
     python -m scanner
-    python scanner/app.py
 """
 
 import asyncio
@@ -1217,9 +1216,11 @@ class ScannerApp(
     # ── Backtest ────────────────────────────────────────────────────────
 
     def _run_backtest(self, e=None):
-        """Run the backtest CLI in a subprocess and open its HTML report.
+        """Run the backtest CLI for the selected strategy and open its report.
 
         Subprocess, not in-process: ``backtest.main()`` parses ``sys.argv``.
+        The daily screener uses ``backtest`` (v1); Weekly V4 Swing uses
+        ``backtest_v2`` — v1 does not implement that strategy.
         No cancel in v1 — the daemon thread just runs to completion.
         """
         lock = getattr(self, "_state_lock", None)
@@ -1235,6 +1236,8 @@ class ScannerApp(
 
         html_path = os.path.join(REPORTS_DIR, "backtest_report.html")
         csv_path = os.path.join(REPORTS_DIR, "backtest_trades.csv")
+        strategy = str(self.settings.get("strategy", "daily_screener"))
+        score = self.settings.get("min_score", 50)
         # The subprocess reads settings from the db — persist what's on screen.
         try:
             save_settings(self.settings)
@@ -1244,7 +1247,10 @@ class ScannerApp(
         def _bg():
             kind, msg = "error", "Backtest failed"
             try:
-                self._engine_log("Backtest started (nifty50, app settings) …")
+                self._engine_log(
+                    f"Backtest started "
+                    f"({STRATEGY_LABELS.get(strategy, strategy)}, nifty50) …"
+                )
                 os.makedirs(REPORTS_DIR, exist_ok=True)
                 # Existence must mean *this* run's report: 0-trade runs write none.
                 try:
@@ -1257,8 +1263,21 @@ class ScannerApp(
                     "PYTHONIOENCODING": "utf-8",
                     "PYTHONUNBUFFERED": "1",
                 }
-                proc = subprocess.Popen(
-                    [
+                if strategy == "weekly_v4_swing":
+                    # v1 only simulates the daily screener; V4 lives in v2.
+                    cmd = [
+                        sys.executable,
+                        "-m",
+                        "scanner.backend.backtest_v2",
+                        "--score",
+                        str(score),
+                        "--html",
+                        html_path,
+                        "--csv",
+                        csv_path,
+                    ]
+                else:
+                    cmd = [
                         sys.executable,
                         "-m",
                         "scanner.backend.backtest",
@@ -1266,7 +1285,9 @@ class ScannerApp(
                         html_path,
                         "--csv",
                         csv_path,
-                    ],
+                    ]
+                proc = subprocess.Popen(
+                    cmd,
                     stdout=subprocess.PIPE,
                     stderr=subprocess.STDOUT,
                     text=True,

@@ -14,6 +14,7 @@ from scanner.api.indian_market import (
     _delivery_from_df,
     _pct_change,
     fetch_52week_data,
+    fetch_delivery_data,
     fetch_fii_dii_activity,
     fetch_fii_dii_history,
     flow_window_pcts,
@@ -332,3 +333,24 @@ def test_week52_retries_bo_after_ns_miss():
         week = fetch_52week_data("ZQW52")
     assert calls == ["ZQW52.NS", "ZQW52.BO"]
     assert week is not None and week.week52_high == 550.0
+
+
+def test_delivery_miss_is_negative_cached(monkeypatch):
+    """A failed delivery fetch is cached so later scans skip nselib."""
+    import sys
+    import types
+
+    calls = []
+
+    def _no_rows(**kwargs):
+        calls.append(kwargs)
+        return pd.DataFrame()
+
+    nselib = types.ModuleType("nselib")
+    nselib.capital_market = types.ModuleType("nselib.capital_market")
+    nselib.capital_market.price_volume_and_deliverable_position_data = _no_rows
+    monkeypatch.setitem(sys.modules, "nselib", nselib)
+
+    assert fetch_delivery_data("NODATA") is None
+    assert fetch_delivery_data("NODATA") is None
+    assert len(calls) == 1

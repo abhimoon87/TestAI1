@@ -25,6 +25,7 @@ from scanner.api.data_fetcher import (
     fetch_stock_data,
     resample_ohlcv,
 )
+from scanner.api.data_providers import prune_stale_cache
 
 
 @pytest.fixture(autouse=True)
@@ -1261,7 +1262,7 @@ class TestStreamYieldsPerChunk:
 
 
 class TestScanStartStalePrune:
-    """fetch_batch_yfinance (scan start) sweeps unreachable previous-day entries."""
+    """Cache maintenance runs at startup, not in the scan's download path."""
 
     @staticmethod
     def _write_stale_entry(d, name):
@@ -1282,8 +1283,10 @@ class TestScanStartStalePrune:
         with open(_os.path.join(str(d), name + ".meta"), "w") as f:
             _json.dump({"timestamp": stale, "rows": 60}, f)
 
-    def test_batch_fetch_prunes_stale_entries(self, tmp_path, monkeypatch):
-        """A stale-day pair on disk is gone after the fetch pass runs."""
+    def test_batch_fetch_leaves_stale_entries_for_startup_prune(
+        self, tmp_path, monkeypatch
+    ):
+        """The scan no longer pays for the prune + VACUUM; startup owns it."""
         import os as _os
 
         monkeypatch.setattr("scanner.api.data_providers._last_prune_ts", 0.0)
@@ -1303,12 +1306,10 @@ class TestScanStartStalePrune:
                 result = fetch_batch_yfinance(["RELIANCE"], period="1y")
 
         assert "RELIANCE" in result
-        assert not _os.path.exists(stale_pkl)  # stale pair pruned...
+        assert _os.path.exists(stale_pkl)  # untouched by the scan
+        assert prune_stale_cache(force=True) >= 2  # startup sweep does the work
+        assert not _os.path.exists(stale_pkl)
         assert not _os.path.exists(stale_pkl[:-9] + ".meta")
-        from scanner.shared import db
-
-        n = db.get_conn().execute("SELECT COUNT(*) AS n FROM price_cache").fetchone()
-        assert n["n"] == 1  # ...today's new entry kept (in the db)
 
 
 # ══════════════════════════════════════════════════════════════════════════════

@@ -29,6 +29,7 @@ import functools
 import logging
 import logging.handlers
 import os
+import re
 import sys
 import threading
 import time
@@ -48,6 +49,33 @@ BACKUP_COUNT = 5
 # Custom TRACE level (below DEBUG) for ultra-verbose entry/exit
 TRACE_LEVEL = 5
 logging.addLevelName(TRACE_LEVEL, "TRACE")
+
+# API keys travel in provider URLs/query params (Finnhub, Alpha Vantage,
+# MarketAux). requests' exception text embeds the full URL, so logging
+# `logger.info("... failed: %s", e)` used to write keys to trace.log.
+_SECRET_QUERY_RE = re.compile(
+    r"(?i)\b(token|apikey|api_key|api_token|access_key)=([^&\s\"']+)"
+)
+
+
+def redact_secrets(text: str) -> str:
+    """Mask API-key query params in log text."""
+    return _SECRET_QUERY_RE.sub(r"\1=***", text)
+
+
+class _RedactSecretsFilter(logging.Filter):
+    """Handler filter: redact secrets before a record is formatted/written."""
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        try:
+            msg = record.getMessage()
+        except Exception:
+            return True
+        redacted = redact_secrets(msg)
+        if redacted != msg:
+            record.msg = redacted
+            record.args = None
+        return True
 
 
 def _trace(self, msg, *args, **kwargs):
@@ -114,6 +142,13 @@ def setup_trace(
         ch.setLevel(logging.INFO)  # console less verbose
         ch.setFormatter(formatter)
         root.addHandler(ch)
+
+    # Provider errors echo request URLs — mask API keys before they land
+    # in trace.log or the console.
+    redactor = _RedactSecretsFilter()
+    fh.addFilter(redactor)
+    if console:
+        ch.addFilter(redactor)
 
     # ── Uncaught exception hook ────────────────────────────────────────────
     _prev_excepthook = sys.excepthook

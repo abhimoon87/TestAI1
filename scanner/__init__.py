@@ -22,7 +22,10 @@ logger = logging.getLogger("scanner")
 # Attach a default handler so the package works out-of-the-box even if
 # the application has not called logging.basicConfig().
 if not logger.handlers:
+    from .shared.trace import _RedactSecretsFilter
+
     _handler = logging.StreamHandler(sys.stderr)
     _handler.setFormatter(logging.Formatter("%(message)s"))
+    _handler.addFilter(_RedactSecretsFilter())
     logger.addHandler(_handler)
     logger.setLevel(logging.INFO)

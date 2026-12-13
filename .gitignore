@@ -2,6 +2,15 @@
 __pycache__/
 *.pyc
 *.pyo
+.venv*/
+venv/
+
+# Tool caches
+.pytest_cache/
+.ruff_cache/
+
+# Agent tooling
+.freebuff/
 
 # Generated reports
 Reports/

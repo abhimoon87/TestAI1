@@ -561,18 +561,26 @@ def _enrich_rows_in_place(
                     try:
                         if cached is not None:
                             fund = cached.get("fundamentals")
-                        if fund is None:  # absent or known-none — retry live
+                        needs_fund = fund is None
+                        if needs_fund:  # absent or known-none — retry live
                             fund = _call_with_timeout(
                                 lambda: fetch_fundamentals(ticker),
                                 timeout=TICKER_TIMEOUT,
                             )
-                            if fund is not None and fund is not _TIMEOUT:
-                                keys = provider_keys or (
-                                    cached.get("providers") if cached else None
-                                )
-                                if keys:
-                                    enrichment_put(ticker, keys, fund)
-                        if fund is not None and fund is not _TIMEOUT:
+                            if fund is _TIMEOUT:
+                                fund = None
+                        # Persist the provider keys even when fundamentals
+                        # failed: a 429-era scan used to store nothing, so
+                        # every later scan re-ran all six providers.
+                        keys = provider_keys or (
+                            cached.get("providers") if cached else None
+                        )
+                        upgraded = (
+                            cached is not None and needs_fund and fund is not None
+                        )
+                        if keys and (cached is None or upgraded):
+                            enrichment_put(ticker, keys, fund)
+                        if fund is not None:
                             df.attrs["_fundamentals"] = fund
                     except (RequestException, ValueError, KeyError) as e:
                         logger.debug("Fundamentals fetch failed for %s: %s", ticker, e)
@@ -964,7 +972,7 @@ class ScannerEngine:
 
     def _fetch_global_enrichment(self, settings: dict) -> dict:
         """
-        Fetch macro/mandi data ONCE (not per-ticker) — parallelized.
+        Fetch macro data ONCE (not per-ticker) - parallelized.
         """
         from concurrent.futures import as_completed
 
@@ -980,17 +988,11 @@ class ScannerEngine:
                 econdb_key=get_api_key("ECONDB_API_KEY", api_config),
             )
 
-        def _fetch_mandi():
-            from ..api.free_apis import fetch_mandi_prices
-
-            return fetch_mandi_prices()
-
         futures = {}
-        ex = _DaemonThreadPoolExecutor(max_workers=2)
+        ex = _DaemonThreadPoolExecutor(max_workers=1)
         try:
             if settings.get("use_macro_data", True):
                 futures[ex.submit(_fetch_macro)] = "macro"
-                futures[ex.submit(_fetch_mandi)] = "mandi"
             # 30s cap — a slow/hung source must not stall the whole prepare
             # phase; completed results are kept, stragglers are abandoned.
             try:
@@ -1018,9 +1020,6 @@ class ScannerEngine:
                             global_data["_btc_fear_greed_label"] = (
                                 crypto.fear_greed_label
                             )
-                    elif kind == "mandi" and res:
-                        global_data["_commodity_trend"] = "neutral"
-                        global_data["_commodity_source"] = "mandi"
             except TimeoutError:
                 logger.info(
                     "global enrichment timed out after 30s — keeping %d/%d results",
@@ -1048,7 +1047,7 @@ class ScannerEngine:
 
         enriched = settings.copy()
 
-        # Merge pre-fetched global data (macro/mandi — already fetched once)
+        # Merge pre-fetched global data (macro - already fetched once)
         if global_data:
             enriched.update(global_data)
 

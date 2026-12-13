@@ -338,7 +338,7 @@ def fuzzy_score(query: str, text: str) -> float | None:
         nxt = t.find(ch, pos)
         if nxt == -1:
             return None
-        if nxt == 0 or t[nxt - 1] in " _-/\:":
+        if nxt == 0 or t[nxt - 1] in " _-/\\:":
             boundary_hits += 2.0
         total_gap += nxt - pos
         pos = nxt + 1

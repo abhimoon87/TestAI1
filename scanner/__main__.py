@@ -50,6 +50,15 @@ def main():
     except Exception as exc:
         print(f"Trace setup skipped: {exc}", file=sys.stderr)
 
+    # Cache maintenance belongs at startup, not in the scan: the prune +
+    # VACUUM used to stall the first download chunk of every scan.
+    try:
+        from .api.data_providers import prune_stale_cache
+
+        prune_stale_cache()
+    except Exception as exc:
+        print(f"Cache prune skipped: {exc}", file=sys.stderr)
+
     args = sys.argv[1:]
 
     if "--cli" in args:

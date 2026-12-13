@@ -351,6 +351,25 @@ class TestEnrichRowsInPlaceCache:
 
         assert data_fetcher._enrichment_cache_get("NEW") is None
 
+    def test_cache_miss_keeps_providers_when_fundamentals_fail(self):
+        """Providers are cached even when fundamentals failed (the 0/114-hit
+        bug): the next scan must skip all six provider calls."""
+        df = _tiny_df()
+        rows = [{"ticker": "TCS", "total": 50.0}]
+
+        def enrich(ticker, settings, gd):
+            return {"_sentiment_score": 0.6}
+
+        with patch(
+            "scanner.backend.scanner_engine.fetch_fundamentals", return_value=None
+        ):
+            self._run(rows, {"TCS": df}, enrich)
+
+        entry = data_fetcher._enrichment_cache_get("TCS")
+        assert entry is not None
+        assert entry["providers"] == {"_sentiment_score": 0.6}
+        assert entry["fundamentals"] is None
+
 
 class TestEnrichRowsInPlaceCancel:
     def test_cancel_returns_promptly_without_waiting_for_workers(self):

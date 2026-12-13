@@ -130,6 +130,8 @@ def fetch_delivery_data(ticker: str, days: int = 5) -> DeliveryData | None:
     ).hexdigest()
     cached = _INDIA_CACHE.get(cache_k)
     if cached:
+        if cached.get("__miss__"):
+            return None
         return DeliveryData(**cached, cached=True)
 
     try:
@@ -148,6 +150,7 @@ def fetch_delivery_data(ticker: str, days: int = 5) -> DeliveryData | None:
         result = _delivery_from_df(df, ticker)
         if result is None:
             logger.info("No usable delivery data for %s", ticker)
+            _INDIA_CACHE.set(cache_k, {"__miss__": True})
             return None
 
         _INDIA_CACHE.set(
@@ -166,6 +169,7 @@ def fetch_delivery_data(ticker: str, days: int = 5) -> DeliveryData | None:
 
     except Exception as e:
         logger.info("Delivery data fetch failed for %s: %s", ticker, e)
+        _INDIA_CACHE.set(cache_k, {"__miss__": True})
         return None
 
 

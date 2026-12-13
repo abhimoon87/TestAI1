@@ -77,7 +77,6 @@ from .data_providers import (
     DataProvider,
     _get_cached,
     _set_cached,
-    prune_stale_cache,
 )
 
 
@@ -171,7 +170,7 @@ def _extend_period_for_timeframe(period: str, timeframe: str) -> str:
 
 
 def fetch_stock_data(
-    ticker: str, period: str = "1y", timeframe: str = "D", retries: int = 2
+    ticker: str, period: str = "1y", timeframe: str = "D", retries: int = 1
 ) -> pd.DataFrame | None:
     """
     Fetch OHLCV data for an Indian NSE stock.
@@ -781,10 +780,6 @@ def fetch_batch_yfinance_stream(
     if not tickers:
         return
 
-    # Sweep unreachable cache entries from previous days (once/hour/process)
-    # so day-keyed pkl files never accumulate across scans.
-    prune_stale_cache()
-
     # Deduplicate while preserving order
     seen = set()
     uniq_tickers = []
@@ -875,13 +870,16 @@ def fetch_batch_yfinance_stream(
                 logger.debug("Chunk %d/%d returned empty", ci, len(chunks))
                 return chunk_results
             multi_idx = isinstance(data.columns, pd.MultiIndex)
+            columns_present = (
+                set(data.columns.get_level_values(0)) if multi_idx else set()
+            )
             single = len(to_download) == 1
             for yf_ticker, orig_ticker in ticker_map.items():
                 try:
                     if single and not multi_idx:
                         df = data.copy()
                     elif multi_idx:
-                        if yf_ticker not in data.columns.get_level_values(0):
+                        if yf_ticker not in columns_present:
                             continue
                         df = data[yf_ticker].copy()
                     else:

@@ -56,9 +56,11 @@ If you live on the keyboard: `Ctrl+K` opens the command palette, `Ctrl+R` runs o
 
 | Module | Responsibility |
 |---|---|
-| `scanner/ui/app.py` | Flet GUI — `ScannerApp` wires the view mixins below; owns app lifecycle, scanning/events, scan history, backtest runner, activity log, palette, shortcuts and snackbars |
+| `scanner/ui/app.py` | Flet GUI — `ScannerApp` wires the view mixins below; owns app lifecycle, scan history, backtest runner, activity log, palette, shortcuts and snackbars |
+| `scanner/ui/views_scan.py` | `ScanOrchestrationMixin` — start/stop/stream/complete lifecycle, settings collection, engine callbacks |
 | `scanner/ui/views_layout.py` | `LayoutViewMixin` — dashboard panes (rail, sidebar, main area, right panel), summary + top-pick cards |
 | `scanner/ui/views_results.py` | `ResultsViewMixin` — paginated results grid, data-row/header builders, sorting keys, score chart, row-level news expansion, summary/hero updates |
+| `scanner/ui/views_charts.py` | Chart builders (price, score breakdown, score histogram) used by the detail panel and results header |
 | `scanner/ui/views_panels.py` | `PanelsViewMixin` — news/article/research/extra side panels |
 | `scanner/ui/views_detail.py` | `DetailViewMixin` — per-stock detail panel, institutional/promoter tiles |
 | `scanner/ui/views_cache.py` | `CacheViewMixin` — price/enrichment/negative-cache status cards + clear actions |
@@ -73,7 +75,8 @@ If you live on the keyboard: `Ctrl+K` opens the command palette, `Ctrl+R` runs o
 | `scanner/api/data_providers.py` | `DataProvider` class with provider fallback chains + disk cache |
 | `scanner/api/symbol_fetcher.py` | Live NSE/BSE symbol lists (4 h cache, static fallbacks) |
 | `scanner/shared/universes.py` | ~20 static universes, sector map/colors, live-universe resolution |
-| `scanner/backend/backtest.py` | Backtest engine (`python -m scanner.backend.backtest`) |
+| `scanner/backend/backtest.py` | Daily-screener backtest engine (`python -m scanner.backend.backtest`) |
+| `scanner/backend/backtest_v2.py` | Weekly V4 Swing backtest engine (`python -m scanner.backend.backtest_v2`); reuses the v1 simulation/report pipeline |
 | `scanner/backend/report.py` | Self-contained HTML report generator + keyword news sentiment |
 | `scanner/backend/settings_store.py` | Canonical `DEFAULT_SETTINGS`, settings persistence, API-key registry/loading |
 | `scanner/shared/trace.py` | Rotating trace log, `@trace` decorator, custom TRACE level |
@@ -192,15 +195,22 @@ Field caveats: the list endpoint caps at 100 rows/page (page ≥ 2 is broken) an
 
 ## Backtesting
 
-The backtest engine (`scanner/backend/backtest.py`) replays the full strategy on historical daily data:
+There are two engines, one per strategy:
+
+| Strategy setting | Engine | Command |
+|---|---|---|
+| `daily_screener` (default) | `scanner/backend/backtest.py` | `python -m scanner.backend.backtest --years 3` |
+| `weekly_v4_swing` | `scanner/backend/backtest_v2.py` | `python -m scanner.backend.backtest_v2 --years 5` |
+
+The v1 engine replays the full daily strategy on historical data:
 
 ```bash
 python -m scanner.backend.backtest --years 3   # custom lookback
 ```
 
-In the GUI, `Ctrl+K` → **Run backtest** runs the same engine in the background with the app's current settings and opens `Reports/backtest_report.html` when it finishes.
+In the GUI, `Ctrl+K` → **Run backtest** runs the engine matching the selected strategy in the background (v2 for Weekly V4 Swing) and opens `Reports/backtest_report.html` when it finishes. v2 does not read the app's MA/period settings — it uses the V4 spec defaults and the app's `min_score`; pass its CLI flags for anything else.
 
-Entry: fast MA crosses above slow MA, close above the crossover level, close above the volume-profile POC, and score above `min_score` (plus the ADX gate). Exit: stop loss → target → trailing stop after target, with optional position sizing, ATR stops and sector rotation. `--html` / `--csv` write the report and trade log.
+v1 entry: fast MA crosses above slow MA, close above the crossover level, close above the volume-profile POC, and score above `min_score` (plus the ADX gate). Exit: stop loss → target → trailing stop after target, with optional position sizing, ATR stops and sector rotation. `--html` / `--csv` write the report and trade log.
 
 `BacktestEngine` also takes optional `sim_start` / `sim_end` settings (ISO dates) that restrict the simulated calendar window while all indicators stay precomputed causally on the full series. Each window is an independent, lookahead-free simulation, and positions left open at a window end close at that window's last bar rather than the data's last bar.
 
@@ -222,7 +232,7 @@ pip install pytest-cov
 python -m pytest --cov=scanner --cov-report=term-missing
 ```
 
-Test files live in `scanner/tests/`; external APIs are mocked for the offline suite.
+Test files live in `scanner/tests/`; external APIs are mocked for the offline suite. The `integration` marker runs the live provider smoke test in `scanner/tests/test_integration_live.py`; CI runs it weekly as the provider-drift early warning.
 
 ---
 

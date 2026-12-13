@@ -3,8 +3,8 @@ HMAxEMA Stock Scanner — Main Runner
 Scans Indian stocks and scores them using the same engine as the Pine Script indicator.
 
 Usage:
-    python scanner/run_scanner.py
-    python scanner/run_scanner.py --trend-filter "Bullish + Candle"
+    python -m scanner --cli
+    python -m scanner.backend.run_scanner
 """
 
 import logging

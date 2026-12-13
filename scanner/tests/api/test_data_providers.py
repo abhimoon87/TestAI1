@@ -86,7 +86,10 @@ class TestCacheRoundTrip:
             result = _get_cached("TEST", "1y", "test_cache")
 
         assert result is not None
-        pd.testing.assert_frame_equal(result, df)
+        # _set_cached stores a normalized frame; freq metadata is dropped.
+        pd.testing.assert_frame_equal(
+            result, dp_mod._normalize_daily_index(df), check_freq=False
+        )
 
     def test_expired_cache_returns_none(self, tmp_path):
         """Cache older than TTL should return None."""

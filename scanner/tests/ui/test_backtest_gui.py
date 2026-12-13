@@ -61,6 +61,25 @@ def test_backtest_success_opens_report(monkeypatch, tmp_path):
     assert any("Backtest done" in m for m in app.logged)
 
 
+def test_backtest_weekly_v4_uses_v2_engine(monkeypatch, tmp_path):
+    """Weekly V4 Swing must backtest with the engine that implements it."""
+    monkeypatch.setattr(app_mod, "REPORTS_DIR", str(tmp_path))
+    monkeypatch.setattr(app_mod.webbrowser, "open", lambda url: None)
+    html_path = str(tmp_path / "backtest_report.html")
+    calls = _fake_popen(monkeypatch, html_path, ["ok"])
+    app = _make_app()
+    app.settings["strategy"] = "weekly_v4_swing"
+    app.settings["min_score"] = 70
+
+    app._run_backtest()
+
+    assert wait_until(lambda: not app.backtest_running)
+    cmd = calls["cmd"]
+    assert cmd[1:3] == ["-m", "scanner.backend.backtest_v2"]
+    assert "--score" in cmd and "70" in cmd
+    assert html_path in cmd
+
+
 def test_backtest_no_trades_never_opens_stale_report(monkeypatch, tmp_path):
     """A 0-trade run writes no HTML — the pre-deleted stale file must stay gone."""
     monkeypatch.setattr(app_mod, "REPORTS_DIR", str(tmp_path))

@@ -18,7 +18,7 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.11"
-      - run: pip install "ruff>=0.16,<0.17"
+      - run: pip install "ruff>=0.17,<0.18"
       - run: ruff check .
 
   test:
@@ -39,7 +39,7 @@ jobs:
           pip install pytest pytest-cov
       # Offline unit suite (external APIs are mocked); integration tests are
       # deselected by pytest.ini and run only in the scheduled job below.
-      # Gate: fail if overall coverage drops below 50% (currently ~53%).
+      # Gate: fail if overall coverage drops below 50% (currently ~72%).
       - run: >-
           python -m pytest
           --cov=scanner

@@ -306,7 +306,9 @@ def _read_price_row(key: str, ticker: str) -> pd.DataFrame | None:
     if row is None or time.time() >= row["expires"]:
         return None
     try:
-        return _normalize_daily_index(pd.read_parquet(io.BytesIO(row["payload"])))
+        # Rows are normalized by _set_cached before encoding; re-normalizing
+        # each one on every read cost a pass over the whole universe per scan.
+        return pd.read_parquet(io.BytesIO(row["payload"]))
     except Exception as e:
         logger.info("Cache read failed for %s: %s", ticker, e)
         return None
