@@ -140,7 +140,7 @@ class TestFullRebuildRendersRows:
 
     def test_rows_have_pool_ticker_and_are_visible(self):
         app = _make_app()
-        app.all_results = [_result(i) for i in range(5)]
+        app.all_results = [_result(i) for i in range(40)]
         app.filtered_results = list(app.all_results)
         app.active_view = "dashboard"
         app.scanning = False
@@ -153,8 +153,10 @@ class TestFullRebuildRendersRows:
             for c in app.table_column.controls
             if isinstance(c, ft.Container) and getattr(c, "_pool_ticker", None)
         ]
-        assert len(data_rows) == 5
+        assert len(data_rows) == 40
         for row in data_rows:
+            # Regression: the old fade-in set the first 30 rows to opacity 0
+            # and revealed them from timers; a dropped push left them blank.
             assert row.opacity != 0
 
     def test_summary_and_count_label_populated(self):

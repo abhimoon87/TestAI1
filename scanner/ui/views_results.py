@@ -12,7 +12,6 @@ and on the controls created by ``LayoutViewMixin._build_main_area``
 
 import asyncio
 import logging
-import os
 import threading
 import time
 
@@ -273,7 +272,6 @@ class ResultsViewMixin:
                     row = self._create_row_controls(r, rank, c, row_bg, threshold)
                 new_controls.append(row)
             self.table_column.controls = new_controls
-            self._stagger_rows(new_controls)
 
             logger.info(
                 "_render_current_page POOLED DONE: table_ctrls=%d, shown=%d, results=%d",
@@ -375,7 +373,6 @@ class ResultsViewMixin:
                             r.get("ticker", "?"),
                             exc_info=True,
                         )
-                self._stagger_rows(list(self.table_column.controls))
 
         # ── Shared tail: pagination + summary/hero/chart ──────────────
         show_bar = bool(shown and len(shown) > page_size)
@@ -430,48 +427,6 @@ class ResultsViewMixin:
             len(shown),
             len(results),
         )
-
-    def _stagger_rows(self, rows) -> None:
-        """Batched fade-in for freshly rendered rows (report's rise feel).
-
-        Flet animations have no delay field, so the stagger is three fixed
-        opacity batches on daemon timers rather than 150 per-row timers.
-        Skipped under reduce_motion, mid-scan (streaming re-renders would
-        flicker every batch), and in pytest (timers would race
-        update_calls asserts in tests).
-        """
-        if (
-            not rows
-            or self.scanning
-            or self._motion_reduced()
-            or "PYTEST_CURRENT_TEST" in os.environ
-        ):
-            return
-        try:
-            first = list(rows[:30])
-            for row in first:
-                row.opacity = 0.0
-                row.animate_opacity = ANIM_NORMAL
-            batch = max(1, len(first) // 3)
-            for i in range(0, len(first), batch):
-                chunk = first[i : i + batch]
-                delay = 0.05 * (i // batch)
-
-                def _reveal(chunk=chunk):
-                    # Timer threads cannot page.update() directly — Flet
-                    # drops it and rows stay at opacity=0. Marshal via
-                    # _safe_update (UI thread + single push).
-                    self._safe_update(
-                        lambda c=chunk: [setattr(r, "opacity", 1.0) for r in c]
-                    )
-
-                # daemon: the comment above promises daemon timers — a
-                # pending reveal must never hold process exit hostage.
-                t = threading.Timer(delay, _reveal)
-                t.daemon = True
-                t.start()
-        except Exception:
-            logger.info("Row stagger failed", exc_info=True)
 
     def _make_header_row(self, c):
         headers = []
