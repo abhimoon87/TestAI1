@@ -317,3 +317,46 @@ def test_load_results_unknown_id_is_empty_not_legacy(tmp_path, monkeypatch):
     assert store_mod.load_results(scan_id=99999) == []
     # history is still empty, so the default path imports the legacy file
     assert store_mod.load_results() == [{"ticker": "LEGACY"}]
+
+
+def test_api_key_registry_excludes_fyers_and_includes_ohlcv_keys():
+    assert not any("fyers" in k.lower() for k in store_mod.API_KEY_NAMES)
+    assert "TWELVE_DATA_API_KEY" in store_mod.API_KEY_NAMES
+    assert "EODHD_API_KEY" in store_mod.API_KEY_NAMES
+    assert "ALPHA_VANTAGE_API_KEY" in store_mod.API_KEY_NAMES
+
+
+def test_setup_api_keys_status_prefers_env(tmp_path, monkeypatch):
+    from scanner import setup_api_keys
+
+    cfg = tmp_path / "api_config.json"
+    cfg.write_text(json.dumps({"TWELVE_DATA_API_KEY": "from-file"}), encoding="utf-8")
+    monkeypatch.setattr(setup_api_keys, "CONFIG_FILE", cfg)
+    monkeypatch.setenv("TWELVE_DATA_API_KEY", "from-env")
+    monkeypatch.delenv("EODHD_API_KEY", raising=False)
+
+    status = setup_api_keys.get_current_status()
+    assert status["TWELVE_DATA_API_KEY"] == "from-env"
+    assert status["EODHD_API_KEY"] == ""
+
+
+def test_setup_api_keys_permanent_instructions_include_all_keys(monkeypatch):
+    from scanner import setup_api_keys
+
+    lines = []
+    monkeypatch.setattr(setup_api_keys, "print_section", lambda *a, **k: None)
+    monkeypatch.setattr(
+        setup_api_keys.logger,
+        "info",
+        lambda msg, *args: lines.append(msg % args if args else msg),
+    )
+    setup_api_keys.print_permanent_instructions()
+    text = "\n".join(lines)
+    for key in (
+        "FINNHUB_API_KEY",
+        "ALPHA_VANTAGE_API_KEY",
+        "TWELVE_DATA_API_KEY",
+        "EODHD_API_KEY",
+    ):
+        assert f"$env:{key}" in text
+        assert f"export {key}" in text

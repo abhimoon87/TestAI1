@@ -344,30 +344,40 @@ _PROVIDER_DEFAULTS = {
 }
 
 
+def _cached_providers_for_settings(cached_providers: dict | None, settings: dict) -> dict:
+    """Cached provider keys filtered against the current provider toggles.
+
+    Keys from providers the user has since disabled are dropped (a disabled
+    provider must not leak stale keys into trade reasons), and enabled-but-
+    missing keys get the same defaults live enrichment would set.
+    """
+    providers = dict(cached_providers or {})
+    for prefixes, flag in _PROVIDER_FLAG_PREFIXES:
+        if settings.get(flag, True):
+            for key, default in _PROVIDER_DEFAULTS.items():
+                if key.startswith(prefixes) and key not in providers:
+                    providers[key] = default
+        else:
+            for key in [k for k in providers if k.startswith(prefixes)]:
+                del providers[key]
+    return providers
+
+
 def _enrich_small_cached(ticker, df, settings, global_data, enrich, use_cache=True):
     """Enrichment-cache read-through for the small-universe (full) path.
 
     A hit skips ~3s of provider calls per ticker: cached fundamentals are
     attached to ``df`` and cached provider keys are merged over settings +
-    global data. Keys from providers the user has since disabled are
-    dropped (a disabled provider must not leak stale keys into trade
-    reasons), and enabled-but-missing keys get the same defaults live
-    enrichment would set. A miss runs the live path verbatim and populates
-    the cache, mirroring the phase-2 writer (same key extraction, same
-    skip-empty guard).
+    global data, filtered against the current provider flags. A miss runs
+    the live path verbatim and populates the cache, mirroring the phase-2
+    writer (same key extraction, same skip-empty guard).
     """
     if use_cache:
         cached = enrichment_get(ticker)
         if cached is not None:
-            providers = dict(cached.get("providers") or {})
-            for prefixes, flag in _PROVIDER_FLAG_PREFIXES:
-                if settings.get(flag, True):
-                    for key, default in _PROVIDER_DEFAULTS.items():
-                        if key.startswith(prefixes) and key not in providers:
-                            providers[key] = default
-                else:
-                    for key in [k for k in providers if k.startswith(prefixes)]:
-                        del providers[key]
+            providers = _cached_providers_for_settings(
+                cached.get("providers"), settings
+            )
             fund = cached.get("fundamentals")
             if fund is None:
                 # Cached-None = the last attempt failed (e.g. a Yahoo 429
@@ -533,7 +543,9 @@ def _enrich_rows_in_place(
                 record_enrichment_hit()
                 enriched = dict(settings)
                 enriched.update(global_data or {})
-                enriched.update(cached.get("providers") or {})
+                enriched.update(
+                    _cached_providers_for_settings(cached.get("providers"), settings)
+                )
             else:
                 record_enrichment_miss()
                 try:
@@ -1277,7 +1289,6 @@ class ScannerEngine:
             ScanResult with results list and metadata
         """
         timeframe = _scan_timeframe(settings, timeframe)
-        self._cancel_event.clear()
         result = ScanResult()
         import time as _time
 
@@ -1316,8 +1327,13 @@ class ScannerEngine:
                 timeframe=timeframe,
                 cancel_event=self._cancel_event,
                 on_fallback_progress=lambda done, total: self._progress(
-                    0.05 + 0.05 * (done / max(total, 1)),
+                    0.08 + 0.01 * (done / max(total, 1)),
                     f"Fallback fetch {done}/{total} (jugaad/nselib/marketlens)",
+                ),
+                on_keyed_fallback_progress=lambda done, total: self._progress(
+                    0.09 + 0.01 * (done / max(total, 1)),
+                    f"Keyed fallback fetch {done}/{total} "
+                    "(Twelve Data/EODHD/Alpha Vantage)",
                 ),
             )
             if len(batch_data) < len(tickers):
@@ -1498,6 +1514,10 @@ class ScannerEngine:
                 result.direction_counts.get("Bear", 0),
             )
 
+        # Clear only after this run finishes so cancel() called before the
+        # scan reached its download phase (the UI's Stop-during-startup race)
+        # is honored instead of being wiped at entry. Keeps the engine reusable.
+        self._cancel_event.clear()
         return result
 
     @trace(level=logging.INFO, log_args=True)
@@ -1525,7 +1545,6 @@ class ScannerEngine:
         """
         timeframe = _scan_timeframe(settings, timeframe)
         batch_cb = on_batch
-        self._cancel_event.clear()
         result = ScanResult()
         import time as _time
 
@@ -1587,8 +1606,13 @@ class ScannerEngine:
                 timeframe=timeframe,
                 cancel_event=self._cancel_event,
                 on_fallback_progress=lambda done, total: self._progress(
-                    0.05 + 0.05 * (done / max(total, 1)),
+                    0.08 + 0.01 * (done / max(total, 1)),
                     f"Fallback fetch {done}/{total} (jugaad/nselib/marketlens)",
+                ),
+                on_keyed_fallback_progress=lambda done, total: self._progress(
+                    0.09 + 0.01 * (done / max(total, 1)),
+                    f"Keyed fallback fetch {done}/{total} "
+                    "(Twelve Data/EODHD/Alpha Vantage)",
                 ),
             ):
                 if self._cancel_event.is_set():
@@ -1601,7 +1625,7 @@ class ScannerEngine:
                 batch_data_all.update(chunk_data)
                 fetched_so_far += len(chunk_data)
                 self._progress(
-                    0.05 + (fetched_so_far / max(total_tickers, 1) * 0.05),
+                    0.05 + (fetched_so_far / max(total_tickers, 1) * 0.03),
                     f"Batch {batch_idx}: {len(chunk_data)} downloaded ({fetched_so_far}/{total_tickers})",
                 )
                 self._log(
@@ -1755,4 +1779,6 @@ class ScannerEngine:
                 result.direction_counts.get("Bear", 0),
             )
 
+        # See scan(): clear after completion, never at entry.
+        self._cancel_event.clear()
         return result

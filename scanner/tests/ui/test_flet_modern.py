@@ -37,6 +37,28 @@ def _ready_app():
 # ── Fuzzy matcher (pure, no page needed) ──────────────────────────────
 
 
+def test_search_focus_toggles_glow_and_input_gate():
+    """Focusing the ticker search lights an emerald ring and gates hotkeys."""
+    app = _ready_app()
+    assert app.search_box.shadow is None
+
+    app.search_entry.on_focus(None)
+    assert app._input_focused is True
+    assert app.search_box.shadow
+
+    app.search_entry.on_blur(None)
+    assert app._input_focused is False
+    assert app.search_box.shadow is None
+
+
+def test_search_focus_respects_reduce_motion():
+    """Reduce-motion users get the focus ring without the transition."""
+    app = _make_app()
+    app.settings["reduce_motion"] = True
+    app._build_ui()
+    assert app.search_box.animate is None
+
+
 def test_fuzzy_exact_and_prefix_rank_first():
     actions = [
         PaletteAction("go-dashboard", "Go to Dashboard", "Ctrl+1"),

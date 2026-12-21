@@ -11,10 +11,12 @@ the MRO) and rely on ``self.settings``, ``self.theme_colors`` and the
 """
 
 import logging
+import platform
 from typing import ClassVar
 
 import flet as ft
 
+from .. import __version__
 from .ui_kit import (
     RADIUS_MD,
     RADIUS_SM,
@@ -332,8 +334,16 @@ class SettingsViewMixin:
             ],
             vertical_alignment=ft.CrossAxisAlignment.CENTER,
         )
+        self.about_label = ft.Text(
+            f"HMAxEMA Scanner v{__version__} | Flet {getattr(ft, '__version__', '?')} "
+            f"| Python {platform.python_version()}",
+            size=10,
+            color=c["text_faint"],
+            selectable=True,
+        )
         footer = ft.Row(
             [
+                self.about_label,
                 ft.Container(expand=True),
                 ft.TextButton(
                     content=ft.Text("Cancel", size=13),

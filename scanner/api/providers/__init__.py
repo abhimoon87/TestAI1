@@ -9,6 +9,12 @@ logger = logging.getLogger(__name__)
 
 TIMEOUT = object()  # Sentinel for timed-out provider calls
 
+# Refcounted process-default socket timeout: overlapping call_with_timeout
+# workers must not restore each other's temporary value or leak it forever.
+_timeout_lock = threading.Lock()
+_timeout_depth = 0
+_saved_default_timeout: float | None = None
+
 
 def call_with_timeout(fn, timeout: float):
     """Run *fn* on a daemon thread; return ``TIMEOUT`` if it exceeds *timeout*.
@@ -18,26 +24,42 @@ def call_with_timeout(fn, timeout: float):
     """
     import socket as _socket
 
+    global _timeout_depth, _saved_default_timeout
+
     result = [None]
     exc = [None]
 
+    def _enter_timeout():
+        global _timeout_depth, _saved_default_timeout
+        with _timeout_lock:
+            if _timeout_depth == 0:
+                _saved_default_timeout = _socket.getdefaulttimeout()
+            try:
+                cur = _socket.getdefaulttimeout()
+                if cur is None or timeout < cur:
+                    _socket.setdefaulttimeout(timeout)
+            except Exception:
+                logger.debug("Failed to set socket timeout", exc_info=True)
+            _timeout_depth += 1
+
+    def _exit_timeout():
+        global _timeout_depth
+        with _timeout_lock:
+            _timeout_depth -= 1
+            if _timeout_depth == 0:
+                try:
+                    _socket.setdefaulttimeout(_saved_default_timeout)
+                except Exception:
+                    logger.debug("Failed to restore socket timeout", exc_info=True)
+
     def _target():
-        old = None
-        try:
-            old = _socket.getdefaulttimeout()
-            _socket.setdefaulttimeout(timeout)
-        except Exception:
-            logger.debug("Failed to set socket timeout", exc_info=True)
+        _enter_timeout()
         try:
             result[0] = fn()
         except Exception as e:
             exc[0] = e
         finally:
-            try:
-                if old is not None:
-                    _socket.setdefaulttimeout(old)
-            except Exception:
-                logger.debug("Failed to restore socket timeout", exc_info=True)
+            _exit_timeout()
 
     t = threading.Thread(target=_target, daemon=True)
     t.start()

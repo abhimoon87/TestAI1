@@ -653,6 +653,7 @@ class TestFetchBatchFallback:
             "1y",
             skip=("yfinance",),
             provider_timeout=FALLBACK_PROVIDER_TIMEOUT,
+            failed_providers=[],
         )
 
     def test_no_fallback_when_batch_complete(self):
@@ -747,6 +748,7 @@ class TestFetchBatchFallback:
             "2y",
             skip=("yfinance",),
             provider_timeout=FALLBACK_PROVIDER_TIMEOUT,
+            failed_providers=[],
         )
         assert len(result["TCS"]) < 500  # resampled to weekly bars
         assert len(result["TCS"]) >= 50
@@ -781,6 +783,7 @@ class TestFetchBatchFallback:
             "1y",
             skip=("yfinance",),
             provider_timeout=FALLBACK_PROVIDER_TIMEOUT,
+            failed_providers=[],
         )
 
     def test_fallback_attempts_all_when_nse_list_unavailable(self):
@@ -1470,6 +1473,170 @@ class TestBseBoPass:
         assert self._bo_calls(mock_yf) == [["BSETST.BO"]]
         mock_membership.assert_not_called()
         mock_fb.assert_not_called()  # full recovery — NSE fallback not needed
+
+    def test_missing_recovered_via_bse_scrip_code_bo(self):
+        """When <Security Id>.BO misses, retry <Security Code>.BO and map back."""
+
+        def fake_download(ticker_list, **kw):
+            if any(str(t).endswith(".NS") for t in ticker_list):
+                return _make_yf_download_result(["NSETEST.NS"], n=60, force_multi=True)
+            if ticker_list == ["BSETST.BO"]:
+                return pd.DataFrame()
+            assert ticker_list == ["500999.BO"], ticker_list
+            return _make_yf_download_result(["500999.BO"], n=60, force_multi=True)
+
+        mock_yf = MagicMock()
+        mock_yf.download.side_effect = fake_download
+        with (
+            patch.dict("sys.modules", {"yfinance": mock_yf}),
+            patch("scanner.api.data_fetcher._get_cached", return_value=None),
+            patch("scanner.api.data_fetcher._set_cached"),
+            patch("scanner.api.data_fetcher.time.sleep"),
+            patch(
+                "scanner.api.symbol_fetcher.get_bse_scrip_codes",
+                return_value={"BSETST": "500999"},
+            ),
+            patch("scanner.api.data_fetcher._get_provider", return_value=MagicMock()),
+            patch(
+                "scanner.api.data_fetcher._fetch_fallback_batch", return_value={}
+            ) as mock_fb,
+        ):
+            yields = list(
+                fetch_batch_yfinance_stream(["NSETEST", "BSETST"], period="1y")
+            )
+
+        got = {t for chunk in yields for t in chunk}
+        assert got == {"NSETEST", "BSETST"}
+        assert self._bo_calls(mock_yf) == [["BSETST.BO"], ["500999.BO"]]
+        mock_fb.assert_not_called()
+
+    def test_non_nse_symbols_route_to_keyed_fallback_when_key_configured(self):
+        """With an optional BSE-capable key, non-NSE misses skip jugaad/nselib but try keyed providers."""
+        mock_data = _make_yf_download_result(["RELIANCE.NS"], n=200, force_multi=True)
+        mock_yf = MagicMock()
+        mock_yf.download.return_value = mock_data
+
+        mock_provider = MagicMock()
+        mock_provider.fetch_stock.return_value = _make_daily_ohlcv(200)
+
+        primary_progress: list = []
+        keyed_progress: list = []
+        tickers = ["RELIANCE", "TCS", "BSEONLYXYZ"]
+        with (
+            patch.dict("sys.modules", {"yfinance": mock_yf}),
+            patch("scanner.api.data_fetcher._get_provider", return_value=mock_provider),
+            patch("scanner.api.data_fetcher.FALLBACK_FILTER_MIN_MISSING", 1),
+            patch(
+                "scanner.api.data_fetcher._nse_membership_set",
+                return_value={"RELIANCE", "TCS"},
+            ),
+            patch(
+                "scanner.api.data_fetcher._has_bse_keyed_fallback",
+                return_value=True,
+            ),
+        ):
+            result = fetch_batch_yfinance(
+                tickers,
+                period="1y",
+                on_fallback_progress=lambda done, total: primary_progress.append(
+                    (done, total)
+                ),
+                on_keyed_fallback_progress=lambda done, total: keyed_progress.append(
+                    (done, total)
+                ),
+            )
+
+        assert set(result) == {"RELIANCE", "TCS", "BSEONLYXYZ"}
+        assert primary_progress == [(1, 1)]
+        assert keyed_progress == [(1, 1)]
+        bse_calls = [
+            c
+            for c in mock_provider.fetch_stock.call_args_list
+            if c.args and c.args[0] == "BSEONLYXYZ"
+        ]
+        assert len(bse_calls) == 1
+        assert bse_calls[0].kwargs["skip"] == (
+            "yfinance",
+            "jugaad",
+            "nselib",
+            "marketlens",
+        )
+
+    def test_keyed_fallback_failure_does_not_negative_cache(self):
+        """Quota-limited keyed providers returning None must not mark BSE names dead."""
+        mock_data = _make_yf_download_result(["RELIANCE.NS"], n=200, force_multi=True)
+        mock_yf = MagicMock()
+        mock_yf.download.return_value = mock_data
+
+        mock_provider = MagicMock()
+        mock_provider.fetch_stock.return_value = None
+
+        tickers = ["RELIANCE", "TCS", "BSEONLYXYZ"]
+        with (
+            patch.dict("sys.modules", {"yfinance": mock_yf}),
+            patch("scanner.api.data_fetcher._get_provider", return_value=mock_provider),
+            patch("scanner.api.data_fetcher.FALLBACK_FILTER_MIN_MISSING", 1),
+            patch(
+                "scanner.api.data_fetcher._nse_membership_set",
+                return_value={"RELIANCE", "TCS"},
+            ),
+            patch(
+                "scanner.api.data_fetcher._has_bse_keyed_fallback",
+                return_value=True,
+            ),
+        ):
+            result = fetch_batch_yfinance(tickers, period="1y")
+
+        assert set(result) == {"RELIANCE"}
+        assert not data_fetcher._negative_cache_contains("BSEONLYXYZ")
+
+    def test_latched_keyed_provider_skips_negative_marks(self):
+        """When a keyed provider is rate-limited, unresolved misses stay unmarked."""
+        mock_data = _make_yf_download_result(["RELIANCE.NS"], n=200, force_multi=True)
+        mock_yf = MagicMock()
+        mock_yf.download.return_value = mock_data
+
+        mock_provider = MagicMock()
+        mock_provider.fetch_stock.return_value = None
+
+        with (
+            patch.dict("sys.modules", {"yfinance": mock_yf}),
+            patch("scanner.api.data_fetcher._get_provider", return_value=mock_provider),
+            patch(
+                "scanner.api.data_fetcher._keyed_provider_limited",
+                return_value=True,
+            ),
+        ):
+            result = fetch_batch_yfinance(["RELIANCE", "TCS"], period="1y")
+
+        assert set(result) == {"RELIANCE"}
+        assert not data_fetcher._negative_cache_contains("TCS")
+
+    def test_keyed_provider_failure_skips_negative_marks(self):
+        """A keyed provider's transport/auth error must not mark the symbol dead."""
+        mock_data = _make_yf_download_result(["RELIANCE.NS"], n=200, force_multi=True)
+        mock_yf = MagicMock()
+        mock_yf.download.return_value = mock_data
+
+        def fail_via_keyed(ticker, period, **kwargs):
+            kwargs["failed_providers"].append("twelvedata")
+            return None
+
+        mock_provider = MagicMock()
+        mock_provider.fetch_stock.side_effect = fail_via_keyed
+
+        with (
+            patch.dict("sys.modules", {"yfinance": mock_yf}),
+            patch("scanner.api.data_fetcher._get_provider", return_value=mock_provider),
+            patch(
+                "scanner.api.data_fetcher._keyed_provider_limited",
+                return_value=False,
+            ),
+        ):
+            result = fetch_batch_yfinance(["RELIANCE", "NOKEY"], period="1y")
+
+        assert set(result) == {"RELIANCE"}
+        assert not data_fetcher._negative_cache_contains("NOKEY")
 
 
 class TestDaemonThreadPoolExecutor:

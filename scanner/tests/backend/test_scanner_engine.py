@@ -267,6 +267,50 @@ class TestEnrichRowsInPlaceCache:
         assert seen["_fii_is_buying"] is True
         assert seen["_dii_is_buying"] is False
 
+    def test_cache_hit_drops_disabled_provider_keys(self):
+        """Disabled provider flags must not leak cached keys into the phase-2
+        re-score (same contract as the small-universe path)."""
+        data_fetcher._enrichment_cache_put(
+            "TCS",
+            {"_sentiment_score": 0.9, "_insider_score": 5},
+            {"pe_ratio": 20.0},
+        )
+        df = _tiny_df()
+        rows = [{"ticker": "TCS", "total": 50.0}]
+        seen: dict = {}
+
+        def fake_compute(df_arg, timeframe=None, index_df=None, settings=None):
+            seen.update(settings or {})
+            return {"total": 88.0, "combined_rating": "EXCELLENT"}
+
+        def enrich(*a, **k):
+            raise AssertionError("cache hit, no enrich")
+
+        with (
+            patch(
+                "scanner.backend.scanner_engine.fetch_fundamentals",
+                return_value=None,
+            ),
+            patch(
+                "scanner.backend.scanner_engine.compute_scores",
+                side_effect=fake_compute,
+            ),
+        ):
+            out = _enrich_rows_in_place(
+                rows,
+                {"TCS": df},
+                settings={"use_market_sentiment": False},
+                global_data=None,
+                timeframe="D",
+                index_df=None,
+                enrich=enrich,
+            )
+        row = out[0]
+        assert "_sentiment_score" not in row
+        assert row["_insider_score"] == 5
+        assert "_sentiment_score" not in seen
+        assert seen["_insider_score"] == 5
+
     def test_cache_miss_runs_providers_and_populates_cache(self):
         """A fresh ticker fetches from providers, then caches the result."""
         df = _tiny_df()
@@ -449,6 +493,7 @@ class TestCancelPropagation:
             timeframe="D",
             cancel_event=None,
             on_fallback_progress=None,
+            on_keyed_fallback_progress=None,
         ):
             # Real fetch_batch_yfinance_stream detects the cancel while the
             # in-flight batch is downloading and ends without yielding.
@@ -501,6 +546,7 @@ class TestCancelPropagation:
             timeframe="D",
             cancel_event=None,
             on_fallback_progress=None,
+            on_keyed_fallback_progress=None,
         ):
             entered.set()
             while cancel_event is not None and not cancel_event.is_set():
@@ -577,6 +623,7 @@ class TestCancelPropagation:
             timeframe="D",
             cancel_event=None,
             on_fallback_progress=None,
+            on_keyed_fallback_progress=None,
         ):
             yield {"TCS": df}  # first chunk streams normally
             entered.set()
@@ -633,6 +680,39 @@ class TestCancelPropagation:
         engine.cancel()
         engine.cancel()
         assert engine._cancel_event.is_set()
+
+    def test_cancel_before_scan_starts_is_honored(self):
+        """Stop clicked during the start-up window must not be wiped when the
+        scan reaches its download phase; engine clears only after the run."""
+        engine = ScannerEngine()
+        engine.cancel()
+        seen = {"cancel_set": None}
+
+        def fake_stream(tickers, period="1y", timeframe="D", cancel_event=None, **_kw):
+            seen["cancel_set"] = cancel_event.is_set()
+            for _ in ():
+                yield {}
+
+        with (
+            patch("scanner.backend.scanner_engine.fetch_index_data", return_value=None),
+            patch(
+                "scanner.backend.scanner_engine.fetch_batch_yfinance_stream",
+                fake_stream,
+            ),
+            patch.object(ScannerEngine, "_fetch_global_enrichment", return_value={}),
+        ):
+            result = engine.scan_stream(
+                "NIFTY 50",
+                settings=dict(DEFAULT_SETTINGS),
+                period="1y",
+                timeframe="D",
+                index_symbol="NSEI",
+            )
+
+        assert seen["cancel_set"] is True
+        assert result.cancelled is True
+        assert result.error is None
+        assert not engine._cancel_event.is_set()  # reusable after the run
 
 
 class TestScanWarnings:
@@ -1116,3 +1196,44 @@ class TestPrepareScanMarketLensFilter:
             "NSEI",
         )
         assert tickers == ["AAA", "BBB"]
+
+
+def test_scan_stream_keyed_fallback_progress_is_monotonic(monkeypatch):
+    """Generic and keyed fallback progress use separate monotonic ranges/labels."""
+    engine = ScannerEngine()
+    events = []
+    engine.set_progress_callback(lambda p, text: events.append((p, text)))
+    engine._log = lambda msg: None
+
+    def fake_stream(
+        tickers,
+        period="1y",
+        timeframe="D",
+        cancel_event=None,
+        on_fallback_progress=None,
+        on_keyed_fallback_progress=None,
+    ):
+        on_fallback_progress(0, 2)
+        on_fallback_progress(2, 2)
+        on_keyed_fallback_progress(0, 2)
+        on_keyed_fallback_progress(2, 2)
+        if False:
+            yield {}
+
+    monkeypatch.setattr(
+        engine, "_prepare_scan", lambda *a, **k: (["AAA"], None, {}, False)
+    )
+    monkeypatch.setattr(
+        scanner_engine, "fetch_batch_yfinance_stream", fake_stream
+    )
+    result = engine.scan_stream(
+        "TEST", dict(DEFAULT_SETTINGS), index_symbol="NSEI"
+    )
+
+    assert result.error is None
+    fallback_events = [e for e in events if "fallback fetch" in e[1].lower()]
+    assert [p for p, _ in fallback_events] == pytest.approx(
+        [0.08, 0.09, 0.09, 0.10]
+    )
+    assert "Twelve Data" in fallback_events[2][1]
+    assert "jugaad/nselib/marketlens" in fallback_events[0][1]

@@ -151,11 +151,11 @@ export FINNHUB_API_KEY=cxxxxxxx
 python -m scanner.setup_api_keys
 ```
 
-Every known key, its purpose, and its free tier is registered in `API_KEY_REGISTRY` in `scanner/backend/settings_store.py`. Current registry:
+Every known key is registered in `API_KEY_NAMES` in `scanner/backend/settings_store.py`. Current registry:
 
 | Category | Keys |
 |---|---|
-| Finance | `FINNHUB_API_KEY`, `ALPHA_VANTAGE_API_KEY` |
+| Finance / OHLCV | `FINNHUB_API_KEY`, `ALPHA_VANTAGE_API_KEY`, `TWELVE_DATA_API_KEY`, `EODHD_API_KEY` |
 | News | `MARKETAUX_API_KEY`, `NEWS_API_KEY`, `GNEWS_API_KEY` |
 | Social | `TWITTER_API_KEY`, `TWITTER_AUTH_TOKEN`, `TWITTER_CT0` |
 | Insider | `ALETHEIA_API_KEY`, `CONGRESS_API_KEY` |

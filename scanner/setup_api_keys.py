@@ -59,17 +59,16 @@ def set_env_variable(key, value):
 
 
 def get_current_status():
-    """Check current API key status."""
+    """Check current API key status (env vars take precedence over config file)."""
     config = load_config()
 
-    finnhub_key = config.get("FINNHUB_API_KEY", "") or os.environ.get(
-        "FINNHUB_API_KEY", ""
+    keys = (
+        "FINNHUB_API_KEY",
+        "ALPHA_VANTAGE_API_KEY",
+        "TWELVE_DATA_API_KEY",
+        "EODHD_API_KEY",
     )
-    av_key = config.get("ALPHA_VANTAGE_API_KEY", "") or os.environ.get(
-        "ALPHA_VANTAGE_API_KEY", ""
-    )
-
-    return {"FINNHUB_API_KEY": finnhub_key, "ALPHA_VANTAGE_API_KEY": av_key}
+    return {k: (os.environ.get(k, "") or config.get(k, "")) for k in keys}
 
 
 def setup_finnhub():
@@ -96,27 +95,54 @@ def setup_finnhub():
     return None
 
 
+def _prompt_optional_key(
+    title: str,
+    description: str,
+    url: str,
+    env_var: str,
+) -> str | None:
+    """Interactive prompt for a free-tier optional API key."""
+    print_section(title)
+    logger.info("  %s", description)
+    logger.info("  Sign up / key page: %s", url)
+    logger.info("")
+    key = input(f"  Paste your {env_var} (or press Enter to skip): ").strip()
+    if key:
+        set_env_variable(env_var, key)
+        logger.info("  [OK] %s set for this session", env_var)
+        return key
+    logger.info("  [SKIP] %s setup skipped", env_var)
+    return None
+
+
 def setup_alpha_vantage():
     """Setup Alpha Vantage API key."""
-    print_section("ALPHA VANTAGE SETUP")
-    logger.info("  Alpha Vantage provides technical indicators and fundamentals.")
-    logger.info("  Free tier: 25 API calls per day")
-    logger.info("")
-    logger.info("  Steps to get your API key:")
-    logger.info("  1. Go to: https://www.alphavantage.co/support/#api-key")
-    logger.info("  2. Fill in the form (name, email, usage)")
-    logger.info("  3. Click 'Get Free API Key'")
-    logger.info("  4. Check your email for the key")
-    logger.info("")
+    return _prompt_optional_key(
+        "ALPHA VANTAGE SETUP",
+        "Alpha Vantage provides fundamentals and daily OHLCV fallback (free tier: 25 req/day).",
+        "https://www.alphavantage.co/support/#api-key",
+        "ALPHA_VANTAGE_API_KEY",
+    )
 
-    key = input("  Paste your Alpha Vantage API key (or press Enter to skip): ").strip()
 
-    if key:
-        set_env_variable("ALPHA_VANTAGE_API_KEY", key)
-        logger.info("  [OK] ALPHA_VANTAGE_API_KEY set for this session")
-        return key
-    logger.info("  [SKIP] Alpha Vantage setup skipped")
-    return None
+def setup_twelvedata():
+    """Setup Twelve Data API key (optional OHLCV fallback for NSE/BSE)."""
+    return _prompt_optional_key(
+        "TWELVE DATA SETUP",
+        "Twelve Data provides NSE/BSE daily OHLCV fallback (free tier: 800 req/day).",
+        "https://twelvedata.com/pricing",
+        "TWELVE_DATA_API_KEY",
+    )
+
+
+def setup_eodhd():
+    """Setup EODHD API key (optional OHLCV fallback for NSE/BSE)."""
+    return _prompt_optional_key(
+        "EODHD SETUP",
+        "EODHD provides NSE/BSE EOD OHLCV fallback (free tier: 20 req/day).",
+        "https://eodhd.com/register",
+        "EODHD_API_KEY",
+    )
 
 
 def test_providers():
@@ -148,12 +174,18 @@ def test_providers():
 
 def print_permanent_instructions():
     """Print instructions for permanent setup."""
+    keys = (
+        "FINNHUB_API_KEY",
+        "ALPHA_VANTAGE_API_KEY",
+        "TWELVE_DATA_API_KEY",
+        "EODHD_API_KEY",
+    )
     print_section("PERMANENT SETUP (Optional)")
     logger.info("  To make keys permanent, add them to your system:")
     logger.info("")
     logger.info("  Windows (PowerShell):")
-    logger.info('    $env:FINNHUB_API_KEY="your_key"')
-    logger.info('    $env:ALPHA_VANTAGE_API_KEY="your_key"')
+    for key in keys:
+        logger.info('    $env:%s="your_key"', key)
     logger.info("")
     logger.info("  Windows (System Environment Variables):")
     logger.info("    1. Search 'Environment Variables' in Start Menu")
@@ -161,8 +193,8 @@ def print_permanent_instructions():
     logger.info("    3. Add new User variables")
     logger.info("")
     logger.info("  macOS/Linux:")
-    logger.info('    export FINNHUB_API_KEY="your_key"')
-    logger.info('    export ALPHA_VANTAGE_API_KEY="your_key"')
+    for key in keys:
+        logger.info('    export %s="your_key"', key)
     logger.info("    # Add to ~/.bashrc or ~/.zshrc for persistence")
 
 
@@ -173,25 +205,21 @@ def main():
     # Show current status
     status = get_current_status()
     logger.info("  Current API Key Status:")
-    logger.info(
-        "    FINNHUB_API_KEY:       %s",
-        "SET" if status["FINNHUB_API_KEY"] else "NOT SET",
-    )
-    logger.info(
-        "    ALPHA_VANTAGE_API_KEY: %s",
-        "SET" if status["ALPHA_VANTAGE_API_KEY"] else "NOT SET",
-    )
+    for key_name, key_val in status.items():
+        logger.info("    %-22s %s", f"{key_name}:", "SET" if key_val else "NOT SET")
 
     # Setup keys
     config = load_config()
 
-    finnhub_key = setup_finnhub()
-    if finnhub_key:
-        config["FINNHUB_API_KEY"] = finnhub_key
-
-    av_key = setup_alpha_vantage()
-    if av_key:
-        config["ALPHA_VANTAGE_API_KEY"] = av_key
+    for key_name, prompt_fn in (
+        ("FINNHUB_API_KEY", setup_finnhub),
+        ("ALPHA_VANTAGE_API_KEY", setup_alpha_vantage),
+        ("TWELVE_DATA_API_KEY", setup_twelvedata),
+        ("EODHD_API_KEY", setup_eodhd),
+    ):
+        val = prompt_fn()
+        if val:
+            config[key_name] = val
 
     # Save config
     if config:

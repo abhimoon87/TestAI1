@@ -11,6 +11,7 @@ from unittest.mock import MagicMock, patch
 
 import numpy as np
 import pandas as pd
+import pytest
 
 import scanner.api.data_providers as dp_mod
 from scanner.api.data_providers import (
@@ -1078,3 +1079,224 @@ class TestApiKeyPrecedence:
         self._config(tmp_path, monkeypatch)
         monkeypatch.delenv("FINNHUB_API_KEY", raising=False)
         assert dp_mod._get_api_key("FINNHUB_API_KEY") == "from-file"
+
+
+class TestBseScripCodeAndKeyedOhlcvFallbacks:
+    """BSE scrip-code yfinance variant + optional free-tier API-key OHLCV providers."""
+
+    def test_fetch_yfinance_falls_back_to_bse_scrip_code(self):
+        hist = _make_yf_history(60)
+        seen = []
+
+        def fake_ticker(sym):
+            seen.append(sym)
+            m = MagicMock()
+            m.history.return_value = hist if sym == "500325.BO" else pd.DataFrame()
+            return m
+
+        mock_yf = MagicMock()
+        mock_yf.Ticker.side_effect = fake_ticker
+        with (
+            patch.dict("sys.modules", {"yfinance": mock_yf}),
+            patch("scanner.api.symbol_fetcher.get_bse_scrip_code", return_value="500325"),
+        ):
+            df = _fetch_yfinance("BSETEST", "1y")
+
+        assert df is not None and len(df) == 60
+        assert seen == ["BSETEST.NS", "BSETEST.BO", "500325.BO"]
+
+    def test_unkeyed_ohlcv_providers_skip_without_http(self, monkeypatch):
+        dp_mod._reset_provider_rate_limits()
+        for k in ("TWELVE_DATA_API_KEY", "EODHD_API_KEY", "ALPHA_VANTAGE_API_KEY"):
+            monkeypatch.delenv(k, raising=False)
+        with (
+            patch.object(dp_mod, "_get_api_key", return_value=""),
+            patch("requests.get") as mock_get,
+        ):
+            assert dp_mod._fetch_twelvedata("RELIANCE", "1y") is None
+            assert dp_mod._fetch_eodhd("RELIANCE", "1y") is None
+            assert dp_mod._fetch_alphavantage_ohlcv("RELIANCE", "1y") is None
+        mock_get.assert_not_called()
+
+    def test_twelvedata_normalizes_and_trips_rate_limit(self):
+        dp_mod._reset_provider_rate_limits()
+        values = [
+            {
+                "datetime": f"2025-01-{(i % 28) + 1:02d}",
+                "open": "100.0",
+                "high": "105.0",
+                "low": "99.0",
+                "close": "103.5",
+                "volume": "12345",
+            }
+            for i in range(60)
+        ]
+        ok_resp = MagicMock(status_code=200)
+        ok_resp.json.return_value = {"values": values}
+        with (
+            patch.object(
+                dp_mod,
+                "_get_api_key",
+                side_effect=lambda k: "td_key" if k == "TWELVE_DATA_API_KEY" else "",
+            ),
+            patch("requests.get", return_value=ok_resp),
+        ):
+            df = dp_mod._fetch_twelvedata("RELIANCE", "1y")
+
+        assert df is not None
+        assert list(df.columns) == ["open", "high", "low", "close", "volume"]
+        assert df.index.is_monotonic_increasing
+
+        rl_resp = MagicMock(status_code=429)
+        with (
+            patch.object(dp_mod, "_get_api_key", return_value="td_key"),
+            patch("requests.get", return_value=rl_resp) as mock_get,
+        ):
+            assert dp_mod._fetch_twelvedata("TCS", "1y") is None
+            # Second call skips HTTP once circuit breaker tripped
+            assert dp_mod._fetch_twelvedata("INFY", "1y") is None
+            assert mock_get.call_count == 1
+        dp_mod._reset_provider_rate_limits()
+
+    def test_rate_limit_cooldown_expires(self, monkeypatch):
+        dp_mod._reset_provider_rate_limits()
+        now = [1000.0]
+        monkeypatch.setattr(dp_mod.time, "monotonic", lambda: now[0])
+
+        dp_mod._trip_provider_rate_limit("twelvedata")
+        assert dp_mod._provider_rate_limited("twelvedata")
+
+        now[0] += dp_mod._RATE_LIMIT_COOLDOWN_SECONDS + 1
+        assert not dp_mod._provider_rate_limited("twelvedata")
+        dp_mod._reset_provider_rate_limits()
+
+    def test_eodhd_and_alphavantage_normalize_and_respect_order(self):
+        dp_mod._reset_provider_rate_limits()
+        dates = pd.bdate_range("2025-01-01", periods=60)
+        eod_rows = [
+            {
+                "date": d.strftime("%Y-%m-%d"),
+                "open": 100,
+                "high": 102,
+                "low": 98,
+                "close": 101,
+                "volume": 5000,
+            }
+            for d in dates
+        ]
+        eod_resp = MagicMock(status_code=200)
+        eod_resp.json.return_value = eod_rows
+        with (
+            patch.object(
+                dp_mod,
+                "_get_api_key",
+                side_effect=lambda k: "eod_key" if k == "EODHD_API_KEY" else "",
+            ),
+            patch("requests.get", return_value=eod_resp),
+        ):
+            df_eod = dp_mod._fetch_eodhd("BSETEST", "1y")
+        assert df_eod is not None and len(df_eod) == 60
+
+        av_ts = {
+            d.strftime("%Y-%m-%d"): {
+                "1. open": "100",
+                "2. high": "102",
+                "3. low": "98",
+                "4. close": "101",
+                "5. volume": "5000",
+            }
+            for d in pd.bdate_range(end=pd.Timestamp.today(), periods=60)
+        }
+        av_resp = MagicMock(status_code=200)
+        av_resp.json.return_value = {"Time Series (Daily)": av_ts}
+        with (
+            patch.object(
+                dp_mod,
+                "_get_api_key",
+                side_effect=lambda k: (
+                    "av_key" if k == "ALPHA_VANTAGE_API_KEY" else ""
+                ),
+            ),
+            patch("requests.get", return_value=av_resp),
+        ):
+            df_av = dp_mod._fetch_alphavantage_ohlcv("BSETEST", "1y")
+        assert df_av is not None and len(df_av) >= 50
+
+        # Verify DataProvider prefers keyed OHLCV over close-only marketlens
+        provider = DataProvider(use_cache=False)
+        with (
+            patch.object(dp_mod, "_fetch_yfinance", return_value=None),
+            patch.object(dp_mod, "_fetch_jugaad", return_value=None),
+            patch.object(dp_mod, "_fetch_nselib", return_value=None),
+            patch.object(dp_mod, "_fetch_twelvedata", return_value=df_eod),
+            patch.object(dp_mod, "_fetch_marketlens_price") as mock_ml,
+        ):
+            got = provider.fetch_stock("BSETEST", "1y")
+        assert got is not None
+        assert provider.last_provider == "twelvedata"
+        mock_ml.assert_not_called()
+
+    def test_keyed_error_raises_and_timeout_budget_is_capped(self):
+        """Non-429 keyed errors propagate; requests stay inside provider_timeout."""
+        dp_mod._reset_provider_rate_limits()
+        bad = MagicMock(status_code=503)
+        bad.raise_for_status.side_effect = RuntimeError("503 Service Unavailable")
+        with (
+            patch.object(
+                dp_mod,
+                "_get_api_key",
+                side_effect=lambda k: "td_key" if k == "TWELVE_DATA_API_KEY" else "",
+            ),
+            patch("requests.get", return_value=bad) as mock_get,
+        ):
+            with pytest.raises(dp_mod.ProviderFetchError):
+                dp_mod._fetch_twelvedata("RELIANCE", "1y", timeout_cap=10)
+
+        assert mock_get.call_count >= 1
+        assert all(c.kwargs["timeout"] <= 9.5 for c in mock_get.call_args_list)
+
+        provider = DataProvider(use_cache=False)
+        seen_caps = []
+
+        def fail_td(ticker, period, timeout_cap=None):
+            seen_caps.append(timeout_cap)
+            raise dp_mod.ProviderFetchError("401 Unauthorized")
+
+        failed: list[str] = []
+        with (
+            patch.object(dp_mod, "_fetch_yfinance", return_value=None),
+            patch.object(dp_mod, "_fetch_jugaad", return_value=None),
+            patch.object(dp_mod, "_fetch_nselib", return_value=None),
+            patch.object(dp_mod, "_fetch_twelvedata", side_effect=fail_td),
+            patch.object(dp_mod, "_fetch_eodhd", return_value=None),
+            patch.object(dp_mod, "_fetch_alphavantage_ohlcv", return_value=None),
+            patch.object(dp_mod, "_fetch_marketlens_price", return_value=None),
+        ):
+            got = provider.fetch_stock(
+                "RELIANCE", "1y", provider_timeout=5, failed_providers=failed
+            )
+
+        assert got is None
+        assert seen_caps == [5]
+        assert failed == ["twelvedata"]
+
+    def test_rate_limit_skip_is_recorded_as_provider_failure(self):
+        """A latched keyed provider is reported in failed_providers for callers."""
+        dp_mod._reset_provider_rate_limits()
+        dp_mod._trip_provider_rate_limit("eodhd")
+        provider = DataProvider(use_cache=False)
+        failed: list[str] = []
+        with (
+            patch.object(dp_mod, "_fetch_yfinance", return_value=None),
+            patch.object(dp_mod, "_fetch_jugaad", return_value=None),
+            patch.object(dp_mod, "_fetch_nselib", return_value=None),
+            patch.object(dp_mod, "_fetch_twelvedata", return_value=None),
+            patch.object(dp_mod, "_fetch_alphavantage_ohlcv", return_value=None),
+            patch.object(dp_mod, "_fetch_marketlens_price", return_value=None),
+        ):
+            got = provider.fetch_stock(
+                "RELIANCE", "1y", failed_providers=failed
+            )
+        dp_mod._reset_provider_rate_limits()
+        assert got is None
+        assert failed == ["eodhd"]

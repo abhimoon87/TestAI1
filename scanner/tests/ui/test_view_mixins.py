@@ -146,6 +146,20 @@ class TestBuildSettingsView:
 
         assert app._settings_inputs["stale_member_max_age_days"].value == "60.0"
 
+    def test_settings_build_creates_about_version_line(self):
+        """Settings footer shows app, Flet and Python versions."""
+        import flet as ft
+
+        from scanner import __version__
+
+        app = _make_app()
+        app._build_settings_view()
+
+        txt = app.about_label.value
+        assert f"v{__version__}" in txt
+        assert f"Flet {getattr(ft, '__version__', '?')}" in txt
+        assert "Python" in txt
+
     def test_settings_build_creates_stale_audit_controls(self):
         """Settings page ships the audit button + Apply fixes button + status."""
         app = _make_app()

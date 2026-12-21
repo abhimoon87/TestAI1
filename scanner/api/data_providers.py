@@ -2,10 +2,11 @@
 Multi-source data provider with fallback chain for Indian stock market.
 
 Provider priority for OHLCV:
-  1. yfinance — Yahoo Finance, no auth needed
+  1. yfinance — Yahoo Finance (.NS, <id>.BO, <code>.BO), no auth needed
   2. jugaad-data — NSE official API, no auth needed
   3. nselib — NSE library, no auth needed
-  4. Market Lens — close+volume only (NaN high/low), last resort
+  4. Twelve Data / EODHD / Alpha Vantage — optional free-tier API-key OHLCV fallbacks (NSE + BSE)
+  5. Market Lens — close+volume only (NaN high/low), last resort
 
 Provider strategy for Fundamentals — fetch ALL free sources, save each
 raw result, then compile the four score fields (pe_ratio, eps_growth,
@@ -592,26 +593,34 @@ def _fetch_marketlens_index(ticker: str, period: str) -> pd.DataFrame | None:
 
 
 def _fetch_yfinance(ticker: str, period: str) -> pd.DataFrame | None:
-    """Fetch OHLCV from Yahoo Finance."""
+    """Fetch OHLCV from Yahoo Finance (.NS, then <id>.BO / <code>.BO)."""
     try:
         import yfinance as yf
-
-        nse_ticker = f"{ticker}.NS"
-        stock = yf.Ticker(nse_ticker)
-        df = stock.history(period=period, auto_adjust=True)
-
-        if df is None or df.empty:
-            return None
-
-        df = df[["Open", "High", "Low", "Close", "Volume"]].copy()
-        df.columns = ["open", "high", "low", "close", "volume"]
-        return df.dropna()
-
     except ImportError:
         return None
-    except Exception as e:
-        logger.info("yfinance failed for %s: %s", ticker, e)
-        return None
+
+    try:
+        from .symbol_fetcher import get_bse_scrip_code
+
+        bse_code = get_bse_scrip_code(ticker)
+    except Exception:
+        bse_code = None
+
+    for yf_ticker in yf_quote_variants(ticker, bse_code=bse_code):
+        try:
+            stock = yf.Ticker(yf_ticker)
+            df = stock.history(period=period, auto_adjust=True)
+            if df is None or df.empty:
+                continue
+            df = df[["Open", "High", "Low", "Close", "Volume"]].copy()
+            df.columns = ["open", "high", "low", "close", "volume"]
+            cleaned = df.dropna()
+            if not cleaned.empty:
+                return cleaned
+        except Exception as e:
+            logger.info("yfinance failed for %s (%s): %s", ticker, yf_ticker, e)
+            continue
+    return None
 
 
 def _fetch_yfinance_index(ticker: str, period: str) -> pd.DataFrame | None:
@@ -709,6 +718,305 @@ def _fetch_nselib(ticker: str, period: str) -> pd.DataFrame | None:
     except Exception as e:
         logger.info("nselib failed for %s: %s", ticker, e)
         return None
+
+
+# ══════════════════════════════════════════════════════════════════════════════
+# OPTIONAL FREE-TIER API-KEY OHLCV FALLBACKS (NSE + BSE)
+# ══════════════════════════════════════════════════════════════════════════════
+
+_PERIOD_DAYS = {"6mo": 180, "1y": 365, "2y": 730, "3y": 1095, "5y": 1825}
+_RATE_LIMIT_LOCK = threading.Lock()
+_RATE_LIMITED_UNTIL: dict[str, float] = {}
+# Free tiers reset per minute/day; 60s lets the next scan or batch retry
+# instead of disabling the provider for the rest of the app session.
+_RATE_LIMIT_COOLDOWN_SECONDS = 60.0
+_KEYED_OHLCV_PROVIDERS = ("twelvedata", "eodhd", "alphavantage")
+
+
+def _provider_rate_limited(provider_name: str) -> bool:
+    with _RATE_LIMIT_LOCK:
+        until = _RATE_LIMITED_UNTIL.get(provider_name)
+        if until is None:
+            return False
+        if time.monotonic() >= until:
+            _RATE_LIMITED_UNTIL.pop(provider_name, None)
+            return False
+        return True
+
+
+def _trip_provider_rate_limit(provider_name: str) -> None:
+    now = time.monotonic()
+    with _RATE_LIMIT_LOCK:
+        first_trip = _RATE_LIMITED_UNTIL.get(provider_name, 0.0) <= now
+        _RATE_LIMITED_UNTIL[provider_name] = now + _RATE_LIMIT_COOLDOWN_SECONDS
+    if first_trip:
+        logger.warning(
+            "Provider %s hit rate/quota limit — skipping for %.0fs",
+            provider_name,
+            _RATE_LIMIT_COOLDOWN_SECONDS,
+        )
+
+
+def _reset_provider_rate_limits() -> None:
+    with _RATE_LIMIT_LOCK:
+        _RATE_LIMITED_UNTIL.clear()
+
+
+class ProviderFetchError(RuntimeError):
+    """Keyed provider transport/auth/service failure (not a no-data answer)."""
+
+
+def _keyed_deadline(timeout_cap: float | None) -> float | None:
+    if timeout_cap is None:
+        return None
+    # Headroom so the HTTP call errors inside the worker thread before
+    # call_with_timeout abandons that thread.
+    return time.monotonic() + max(0.01, timeout_cap - 0.5)
+
+
+def _keyed_request_timeout(default: float, deadline: float | None) -> float:
+    if deadline is None:
+        return default
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raise ProviderFetchError("keyed provider time budget exhausted")
+    return min(default, remaining)
+
+
+def _finalize_ohlcv_frame(df: pd.DataFrame) -> pd.DataFrame | None:
+    """Coerce numeric OHLCV columns, sort ascending DatetimeIndex, drop NaNs."""
+    if df is None or df.empty:
+        return None
+    cols = ["open", "high", "low", "close", "volume"]
+    for c in cols:
+        if c not in df.columns:
+            return None
+        df[c] = pd.to_numeric(df[c], errors="coerce")
+    df = df[cols].dropna()
+    if df.empty:
+        return None
+    df = df[~df.index.isna()].sort_index()
+    df.index.name = None
+    return df if not df.empty else None
+
+
+def _bse_code_or_none(ticker: str) -> str | None:
+    try:
+        from .symbol_fetcher import get_bse_scrip_code
+
+        return get_bse_scrip_code(ticker)
+    except Exception:
+        return None
+
+
+def _fetch_twelvedata(
+    ticker: str, period: str, timeout_cap: float | None = None
+) -> pd.DataFrame | None:
+    """Fetch daily OHLCV from Twelve Data (optional free-tier API key)."""
+    api_key = _get_api_key("TWELVE_DATA_API_KEY")
+    if not api_key or _provider_rate_limited("twelvedata"):
+        return None
+    import requests
+
+    deadline = _keyed_deadline(timeout_cap)
+    days = _PERIOD_DAYS.get(period, 365)
+    outputsize = min(max(int(days * 0.75), 100), 5000)
+    bse_code = _bse_code_or_none(ticker)
+    symbols = [f"{ticker}:NSE", f"{ticker}:BSE"]
+    if bse_code and bse_code != ticker:
+        symbols.append(f"{bse_code}:BSE")
+
+    failure: Exception | None = None
+    for sym in symbols:
+        if _provider_rate_limited("twelvedata"):
+            return None
+        try:
+            resp = requests.get(
+                "https://api.twelvedata.com/time_series",
+                params={
+                    "symbol": sym,
+                    "interval": "1day",
+                    "outputsize": outputsize,
+                    "apikey": api_key,
+                },
+                timeout=_keyed_request_timeout(12, deadline),
+            )
+            if resp.status_code == 429:
+                _trip_provider_rate_limit("twelvedata")
+                return None
+            resp.raise_for_status()
+            payload = resp.json()
+            if payload.get("code") == 429:
+                _trip_provider_rate_limit("twelvedata")
+                return None
+            code = payload.get("code")
+            if code not in (None, 200):
+                failure = ProviderFetchError(
+                    f"twelvedata error for {sym}: {payload.get('message') or code}"
+                )
+                continue
+            values = payload.get("values")
+            if not isinstance(values, list):
+                failure = ProviderFetchError(
+                    f"twelvedata unexpected payload for {sym}"
+                )
+                continue
+            if not values:
+                continue
+            df = pd.DataFrame(values)
+            if "datetime" not in df.columns:
+                continue
+            df["datetime"] = pd.to_datetime(df["datetime"], errors="coerce")
+            df = df.set_index("datetime")
+            if "volume" not in df.columns:
+                df["volume"] = 0.0
+            finalized = _finalize_ohlcv_frame(df)
+            if finalized is not None:
+                return finalized
+        except Exception as e:
+            logger.info("Twelve Data OHLCV failed for %s (%s): %s", ticker, sym, e)
+            failure = e
+            continue
+    if failure is not None:
+        raise ProviderFetchError(str(failure)) from failure
+    return None
+
+
+def _fetch_eodhd(
+    ticker: str, period: str, timeout_cap: float | None = None
+) -> pd.DataFrame | None:
+    """Fetch daily OHLCV from EODHD (optional free-tier API key)."""
+    api_key = _get_api_key("EODHD_API_KEY")
+    if not api_key or _provider_rate_limited("eodhd"):
+        return None
+    import requests
+
+    deadline = _keyed_deadline(timeout_cap)
+    days = _PERIOD_DAYS.get(period, 365)
+    start = (date.today() - timedelta(days=days)).isoformat()
+    bse_code = _bse_code_or_none(ticker)
+    symbols = [f"{ticker}.NSE", f"{ticker}.BSE"]
+    if bse_code and bse_code != ticker:
+        symbols.append(f"{bse_code}.BSE")
+
+    failure: Exception | None = None
+    for sym in symbols:
+        if _provider_rate_limited("eodhd"):
+            return None
+        try:
+            resp = requests.get(
+                f"https://eodhd.com/api/eod/{sym}",
+                params={"api_token": api_key, "fmt": "json", "from": start},
+                timeout=_keyed_request_timeout(12, deadline),
+            )
+            if resp.status_code in (402, 429):
+                _trip_provider_rate_limit("eodhd")
+                return None
+            resp.raise_for_status()
+            rows = resp.json()
+            if isinstance(rows, dict):
+                failure = ProviderFetchError(
+                    f"eodhd error for {sym}: {rows.get('error') or rows}"
+                )
+                continue
+            if not isinstance(rows, list):
+                failure = ProviderFetchError(f"eodhd unexpected payload for {sym}")
+                continue
+            if not rows:
+                continue
+            df = pd.DataFrame(rows)
+            if "date" not in df.columns:
+                continue
+            df["date"] = pd.to_datetime(df["date"], errors="coerce")
+            df = df.set_index("date")
+            if "volume" not in df.columns:
+                df["volume"] = 0.0
+            finalized = _finalize_ohlcv_frame(df)
+            if finalized is not None:
+                return finalized
+        except Exception as e:
+            logger.info("EODHD OHLCV failed for %s (%s): %s", ticker, sym, e)
+            failure = e
+            continue
+    if failure is not None:
+        raise ProviderFetchError(str(failure)) from failure
+    return None
+
+
+def _fetch_alphavantage_ohlcv(
+    ticker: str, period: str, timeout_cap: float | None = None
+) -> pd.DataFrame | None:
+    """Fetch daily OHLCV from Alpha Vantage TIME_SERIES_DAILY (optional key)."""
+    api_key = _get_api_key("ALPHA_VANTAGE_API_KEY")
+    if not api_key or _provider_rate_limited("alphavantage"):
+        return None
+    import requests
+
+    deadline = _keyed_deadline(timeout_cap)
+    days = _PERIOD_DAYS.get(period, 365)
+    cutoff = pd.Timestamp(date.today() - timedelta(days=days))
+    bse_code = _bse_code_or_none(ticker)
+    symbols = [f"{ticker}.BSE"]
+    if bse_code and bse_code != ticker:
+        symbols.append(f"{bse_code}.BSE")
+
+    failure: Exception | None = None
+    for sym in symbols:
+        if _provider_rate_limited("alphavantage"):
+            return None
+        try:
+            resp = requests.get(
+                "https://www.alphavantage.co/query",
+                params={
+                    "function": "TIME_SERIES_DAILY",
+                    "symbol": sym,
+                    "outputsize": "full",
+                    "apikey": api_key,
+                },
+                timeout=_keyed_request_timeout(15, deadline),
+            )
+            if resp.status_code == 429:
+                _trip_provider_rate_limit("alphavantage")
+                return None
+            resp.raise_for_status()
+            payload = resp.json()
+            if isinstance(payload, dict) and ("Note" in payload or "Information" in payload):
+                _trip_provider_rate_limit("alphavantage")
+                return None
+            if not isinstance(payload, dict):
+                failure = ProviderFetchError(
+                    f"alphavantage unexpected payload for {sym}"
+                )
+                continue
+            ts = payload.get("Time Series (Daily)")
+            if not isinstance(ts, dict) or not ts:
+                failure = ProviderFetchError(
+                    f"alphavantage error for {sym}: "
+                    f"{payload.get('Error Message') or 'no time series'}"
+                )
+                continue
+            df = pd.DataFrame.from_dict(ts, orient="index").rename(
+                columns={
+                    "1. open": "open",
+                    "2. high": "high",
+                    "3. low": "low",
+                    "4. close": "close",
+                    "5. volume": "volume",
+                }
+            )
+            df.index = pd.to_datetime(df.index, errors="coerce")
+            finalized = _finalize_ohlcv_frame(df)
+            if finalized is not None:
+                trimmed = finalized[finalized.index >= cutoff]
+                if not trimmed.empty:
+                    return trimmed
+        except Exception as e:
+            logger.info("Alpha Vantage OHLCV failed for %s (%s): %s", ticker, sym, e)
+            failure = e
+            continue
+    if failure is not None:
+        raise ProviderFetchError(str(failure)) from failure
+    return None
 
 
 # ══════════════════════════════════════════════════════════════════════════════
@@ -1079,16 +1387,18 @@ class DataProvider:
         period: str = "1y",
         skip: tuple[str, ...] = (),
         provider_timeout: float | None = None,
+        failed_providers: list[str] | None = None,
     ) -> pd.DataFrame | None:
         """
         Fetch OHLCV data with provider fallback chain.
 
         Priority:
           1. Cache (if enabled)
-          2. yfinance
+          2. yfinance (.NS, <id>.BO, <code>.BO)
           3. jugaad-data
           4. nselib
-          5. Market Lens (close+volume only — degraded frame)
+          5. Optional free-tier API keys (Twelve Data, EODHD, Alpha Vantage)
+          6. Market Lens (close+volume only — degraded frame)
 
         Args:
             skip: Provider names to exclude from the chain. Used by the
@@ -1100,6 +1410,9 @@ class DataProvider:
                   like one that returned no data (its thread keeps running
                   in the background as a daemon). Used by the batch fallback
                   so dead symbols fail fast instead of stalling a worker.
+            failed_providers: Optional list that receives the names of
+                  providers that raised or timed out, so callers can tell a
+                  provider outage apart from a symbol with no data.
         """
         with self._meta_lock:
             self.last_provider = None
@@ -1113,12 +1426,29 @@ class DataProvider:
                     self.last_provider = "cache"
                 return cached
 
-        # Provider chain — full OHLC first; Market Lens last because it is
-        # close-only and must never shadow a working OHLC source.
+        # Provider chain — full OHLC first (keyless, then optional API-keyed);
+        # Market Lens last because it is close-only and must never shadow a
+        # working OHLC source.
         providers = [
             ("yfinance", lambda: _fetch_yfinance(ticker, period)),
             ("jugaad", lambda: _fetch_jugaad(ticker, period)),
             ("nselib", lambda: _fetch_nselib(ticker, period)),
+            (
+                "twelvedata",
+                lambda: _fetch_twelvedata(
+                    ticker, period, timeout_cap=provider_timeout
+                ),
+            ),
+            (
+                "eodhd",
+                lambda: _fetch_eodhd(ticker, period, timeout_cap=provider_timeout),
+            ),
+            (
+                "alphavantage",
+                lambda: _fetch_alphavantage_ohlcv(
+                    ticker, period, timeout_cap=provider_timeout
+                ),
+            ),
             ("marketlens", lambda: _fetch_marketlens_price(ticker, period)),
         ]
 
@@ -1129,6 +1459,8 @@ class DataProvider:
                 if provider_timeout:
                     df = _call_with_timeout(fetch_fn, provider_timeout)
                     if df is _TIMEOUT:
+                        if failed_providers is not None:
+                            failed_providers.append(name)
                         with self._meta_lock:
                             self.last_error = (
                                 f"{name}: timed out after {provider_timeout}s"
@@ -1136,6 +1468,15 @@ class DataProvider:
                         continue
                 else:
                     df = fetch_fn()
+                if (
+                    df is None
+                    and name in _KEYED_OHLCV_PROVIDERS
+                    and _provider_rate_limited(name)
+                ):
+                    # Classify a rate-limit skip as a provider failure even if
+                    # its cooldown expires before the caller inspects the list.
+                    if failed_providers is not None:
+                        failed_providers.append(name)
                 if df is not None and not df.empty and len(df) >= 50:
                     with self._meta_lock:
                         self.last_provider = name
@@ -1143,6 +1484,8 @@ class DataProvider:
                         _set_cached(ticker, period, "cache", df)
                     return df
             except Exception as e:
+                if failed_providers is not None:
+                    failed_providers.append(name)
                 with self._meta_lock:
                     prev = self.last_error
                     err = f"{name}: {e!s}"

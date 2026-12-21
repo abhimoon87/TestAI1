@@ -25,6 +25,24 @@ def _isolate_db(tmp_path):
     db.set_db_path(None)
 
 
+@pytest.fixture(autouse=True)
+def _isolate_api_keys(tmp_path, monkeypatch):
+    """Keep local api_config.json / env keys out of the offline unit suite."""
+    from scanner.api import data_providers
+
+    for key in (
+        "TWELVE_DATA_API_KEY",
+        "EODHD_API_KEY",
+        "ALPHA_VANTAGE_API_KEY",
+    ):
+        monkeypatch.delenv(key, raising=False)
+    monkeypatch.setattr(
+        data_providers, "_config_file", tmp_path / "missing_api_config.json"
+    )
+    monkeypatch.setattr(data_providers, "_API_KEYS", {})
+    monkeypatch.setattr(data_providers, "_API_KEYS_MTIME", 0.0)
+
+
 def safe_to_parquet(df, path, **kwargs):
     """Write a DataFrame to parquet, tolerating pyarrow 25 extension-type race."""
     with _PARQUET_LOCK:

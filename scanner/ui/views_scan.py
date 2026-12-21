@@ -29,6 +29,7 @@ class ScanOrchestrationMixin:
             if self.scanning:
                 return
             self.scanning = True
+            self._scan_engine = None  # Stop must not signal a prior scan's engine
 
         try:
             self.settings = self._collect_settings()

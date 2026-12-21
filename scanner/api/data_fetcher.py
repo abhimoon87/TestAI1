@@ -622,12 +622,34 @@ def _nse_membership_set() -> set | None:
     return None
 
 
+def _has_bse_keyed_fallback() -> bool:
+    """Whether an optional free-tier API key supporting BSE/NSE OHLCV is configured."""
+    from .data_providers import _get_api_key
+
+    return any(
+        bool(_get_api_key(k))
+        for k in ("TWELVE_DATA_API_KEY", "EODHD_API_KEY", "ALPHA_VANTAGE_API_KEY")
+    )
+
+
+_KEYED_PROVIDER_NAMES = ("twelvedata", "eodhd", "alphavantage")
+
+
+def _keyed_provider_limited() -> bool:
+    """True when any optional OHLCV provider is currently rate-limited."""
+    from .data_providers import _provider_rate_limited
+
+    return any(_provider_rate_limited(name) for name in _KEYED_PROVIDER_NAMES)
+
+
 def _fetch_fallback_batch(
     tickers: list,
     period: str = "1y",
     timeframe: str = "D",
     cancel_event: threading.Event | None = None,
     on_progress=None,
+    skip: tuple[str, ...] = ("yfinance",),
+    mark_dead: bool = True,
 ) -> dict:
     """
     Fetch OHLCV for tickers the yfinance batch pass missed, using the
@@ -646,6 +668,8 @@ def _fetch_fallback_batch(
         timeframe: Bar interval 'D' (daily), 'W' (weekly), 'M' (monthly).
         cancel_event: When set, stops the pass early and returns partial results.
         on_progress: Optional callback on_progress(done, total).
+        mark_dead: Write unresolved tickers to the negative cache. Off for the
+            keyed-provider path, where a quota error looks the same as no data.
 
     Returns:
         Dict mapping recovered ticker -> normalized OHLCV DataFrame.
@@ -666,14 +690,22 @@ def _fetch_fallback_batch(
     t0 = time.monotonic()
 
     def _fetch_one(t: str):
+        failed: list[str] = []
         try:
             df = provider.fetch_stock(
                 t,
                 download_period,
-                skip=("yfinance",),
+                skip=skip,
                 provider_timeout=FALLBACK_PROVIDER_TIMEOUT,
+                failed_providers=failed,
             )
             if df is None or df.empty:
+                # A configured keyed provider that errored, timed out or was
+                # rate-limited is not proof the symbol is dead.
+                if any(n in _KEYED_PROVIDER_NAMES for n in failed) or (
+                    _keyed_provider_limited()
+                ):
+                    return "error", t, None
                 return "dead", t, None
             df = resample_ohlcv(df, timeframe)
             if timeframe == "D":
@@ -736,8 +768,11 @@ def _fetch_fallback_batch(
 
     # Remember what really has no data (skip future scans) and forget any
     # symbol that just came back (e.g. suspension lifted since TTL expiry).
-    if no_data or recovered:
-        _negative_cache_update(marks=no_data, clears=list(recovered))
+    # Keyed-provider errors/latches were already classified as "error" per
+    # ticker in _fetch_one, so no_data only holds definitive misses.
+    marks = no_data if mark_dead else []
+    if marks or recovered:
+        _negative_cache_update(marks=marks, clears=list(recovered))
     elapsed = time.monotonic() - t0
     logger.info(
         "fallback_fetch: tickers=%d recovered=%d dead=%d elapsed=%.1fs",
@@ -755,6 +790,7 @@ def fetch_batch_yfinance_stream(
     timeframe: str = "D",
     cancel_event: threading.Event | None = None,
     on_fallback_progress=None,
+    on_keyed_fallback_progress=None,
 ):
     """
     Streaming generator that yields one dict per downloaded chunk.
@@ -807,7 +843,12 @@ def fetch_batch_yfinance_stream(
             MAX_PARALLEL_CHUNKS,
         )
 
-        def _fetch_chunk(chunk: list, ci: int, suffix: str = ".NS") -> dict:
+        def _fetch_chunk(
+            chunk: list,
+            ci: int,
+            suffix: str = ".NS",
+            yf_map: dict[str, str] | None = None,
+        ) -> dict:
             # Cache-first: replay fresh daily bars from the per-ticker disk
             # cache and download only what's missing/expired — repeat scans
             # (within the price-cache TTL) skip re-downloading unchanged
@@ -848,8 +889,14 @@ def fetch_batch_yfinance_stream(
                     len(to_download),
                 )
 
-            yf_tickers = [f"{t}{suffix}" for t in to_download]
-            ticker_map = {f"{t}{suffix}": t for t in to_download}
+            if yf_map is not None:
+                ticker_map = {yf_map[t]: t for t in to_download if t in yf_map}
+                yf_tickers = list(ticker_map)
+            else:
+                yf_tickers = [f"{t}{suffix}" for t in to_download]
+                ticker_map = {f"{t}{suffix}": t for t in to_download}
+            if not yf_tickers:
+                return chunk_results
             try:
                 data = yf.download(
                     yf_tickers,
@@ -981,45 +1028,36 @@ def fetch_batch_yfinance_stream(
         # download-only share.
         logger.info("phase_section=ns elapsed=%.1fs", time.monotonic() - t_ns)
 
-        # ── BSE .BO pass: names the .NS pass missed get one retry via
-        # Yahoo's BSE suffix — BSE-only listings never resolve on .NS, and
-        # the NSE-native fallback below skips them anyway (jugaad/nselib are
-        # mainboard-only). No membership consult here: small missing sets
-        # must not trigger an NSE list fetch (watchlists work even when
-        # nselib is down); a wasted .BO attempt on a dead NSE name is one
-        # cheap no-data download.
-        # ponytail: one yf attempt per 200 unrecovered names per scan —
-        # mark-negative after repeated failures if BSE ALL latency matters.
-        bo_targets: list = (
-            []
-            if (cancel_event is not None and cancel_event.is_set())
-            else [t for t in tickers if t not in seen_tickers]
-        )
-        t_bo = time.monotonic()
-        if bo_targets:
-            chunks = [
-                bo_targets[i : i + CHUNK] for i in range(0, len(bo_targets), CHUNK)
+        def _stream_bo_wave(
+            targets: list[str],
+            log_label: str,
+            section: str,
+            yf_map: dict[str, str] | None = None,
+        ):
+            if not targets:
+                return
+            bo_chunks = [
+                targets[i : i + CHUNK] for i in range(0, len(targets), CHUNK)
             ]
-            total = len(bo_targets)
+            t_wave = time.monotonic()
             logger.info(
-                "BSE .BO pass: %d non-NSE tickers still missing — retrying with .BO in %d chunk(s)",
-                total,
-                len(chunks),
+                "%s: %d tickers — retrying in %d chunk(s)",
+                log_label,
+                len(targets),
+                len(bo_chunks),
             )
-            # One wave of parallel chunks (normally 1-3), streamed as each
-            # finishes — the old sequential loop cost ~94s of wall time.
             executor = _DaemonThreadPoolExecutor(
-                max_workers=min(len(chunks), MAX_PARALLEL_CHUNKS)
+                max_workers=min(len(bo_chunks), MAX_PARALLEL_CHUNKS)
             )
             future_to_ci = {
-                executor.submit(_fetch_chunk, chunk, ci, ".BO"): ci
-                for ci, chunk in enumerate(chunks, 1)
+                executor.submit(_fetch_chunk, chunk, ci, ".BO", yf_map): ci
+                for ci, chunk in enumerate(bo_chunks, 1)
             }
             pending = set(future_to_ci)
             while pending:
                 if cancel_event is not None and cancel_event.is_set():
                     executor.shutdown(wait=False, cancel_futures=True)
-                    logger.info("BSE .BO pass cancelled")
+                    logger.info("%s cancelled", log_label)
                     break
                 completed, pending = wait(
                     pending, timeout=0.5, return_when=FIRST_COMPLETED
@@ -1031,14 +1069,49 @@ def fetch_batch_yfinance_stream(
                     try:
                         bo_res = future.result()
                     except Exception as e:
-                        logger.warning("BSE chunk %d failed: %s", ci, e)
+                        logger.warning("%s chunk %d failed: %s", log_label, ci, e)
                         continue
                     if bo_res:
                         seen_tickers.update(bo_res)
                         yield dict(bo_res)
             else:
                 executor.shutdown(wait=True)
-            logger.info("phase_section=bo elapsed=%.1fs", time.monotonic() - t_bo)
+            logger.info("phase_section=%s elapsed=%.1fs", section, time.monotonic() - t_wave)
+
+        # ── BSE .BO pass: names the .NS pass missed get a retry via
+        # Yahoo's BSE suffix (<Security Id>.BO, then <Security Code>.BO when
+        # BSE scrip codes are cached) — BSE-only listings never resolve on .NS.
+        bo_targets: list = (
+            []
+            if (cancel_event is not None and cancel_event.is_set())
+            else [t for t in tickers if t not in seen_tickers]
+        )
+        yield from _stream_bo_wave(bo_targets, "BSE .BO pass", "bo")
+
+        # Second BSE pass: many BSE-only names on Yahoo are indexed by their
+        # 6-digit BSE Security Code (e.g. 500325.BO) rather than Security Id.
+        if not (cancel_event is not None and cancel_event.is_set()):
+            code_targets = [t for t in tickers if t not in seen_tickers]
+            if code_targets:
+                try:
+                    from .symbol_fetcher import get_bse_scrip_codes
+
+                    scrip_codes = get_bse_scrip_codes()
+                except Exception as e:
+                    logger.debug("BSE scrip code lookup skipped: %s", e)
+                    scrip_codes = {}
+                code_yf_map = {
+                    t: f"{scrip_codes[t]}.BO"
+                    for t in code_targets
+                    if scrip_codes.get(t) and scrip_codes[t] != t
+                }
+                if code_yf_map:
+                    yield from _stream_bo_wave(
+                        list(code_yf_map),
+                        "BSE scrip-code .BO pass",
+                        "bo_code",
+                        yf_map=code_yf_map,
+                    )
 
         # ── Fallback: recover tickers the yfinance pass missed ───────────
         t_fb = time.monotonic()
@@ -1066,18 +1139,19 @@ def fetch_batch_yfinance_stream(
                 if nse_members is not None:
                     skipped = [t for t in candidates if t not in nse_members]
                     candidates = [t for t in candidates if t in nse_members]
-            if skipped:
+            bse_keyed = bool(skipped) and _has_bse_keyed_fallback()
+            if skipped and not bse_keyed:
                 logger.info(
                     "Skipping %d non-NSE (BSE-only / delisted) symbols in fallback",
                     len(skipped),
                 )
-            if not candidates:
+            if not candidates and not (skipped and bse_keyed):
                 logger.warning(
                     "yfinance missed %d/%d tickers but none are recoverable (BSE-only or known-dead) — nothing to recover",
                     len(missing),
                     total,
                 )
-            else:
+            if candidates:
                 logger.info(
                     "yfinance missed %d/%d tickers — attempting %d via jugaad-data/nselib...",
                     len(missing),
@@ -1103,6 +1177,35 @@ def fetch_batch_yfinance_stream(
                         "Fallback fetch returned nothing for %d missed tickers",
                         len(candidates),
                     )
+            if (
+                skipped
+                and bse_keyed
+                and not (cancel_event is not None and cancel_event.is_set())
+            ):
+                logger.info(
+                    "Attempting %d non-NSE symbols via configured optional OHLCV API keys...",
+                    len(skipped),
+                )
+                bse_recovered = _fetch_fallback_batch(
+                    skipped,
+                    period=period,
+                    timeframe=timeframe,
+                    cancel_event=cancel_event,
+                    on_progress=(
+                        on_keyed_fallback_progress
+                        if on_keyed_fallback_progress is not None
+                        else on_fallback_progress
+                    ),
+                    skip=("yfinance", "jugaad", "nselib", "marketlens"),
+                    mark_dead=False,
+                )
+                if bse_recovered:
+                    logger.info(
+                        "Keyed OHLCV fallback recovered %d/%d non-NSE tickers",
+                        len(bse_recovered),
+                        len(skipped),
+                    )
+                    yield bse_recovered
 
         logger.info("phase_section=fallback elapsed=%.1fs", time.monotonic() - t_fb)
 
@@ -1123,6 +1226,7 @@ def fetch_batch_yfinance(
     timeframe: str = "D",
     cancel_event=None,
     on_fallback_progress=None,
+    on_keyed_fallback_progress=None,
 ) -> dict:
     """
     Fast batch fetch using yfinance download — chunked for 6k symbols.
@@ -1153,6 +1257,7 @@ def fetch_batch_yfinance(
         timeframe,
         cancel_event=cancel_event,
         on_fallback_progress=on_fallback_progress,
+        on_keyed_fallback_progress=on_keyed_fallback_progress,
     ):
         results.update(batch_data)
     elapsed = _time.monotonic() - t0

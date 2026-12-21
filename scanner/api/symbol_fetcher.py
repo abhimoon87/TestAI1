@@ -305,12 +305,11 @@ def _get_static_fallback(key: str) -> list:
 # BSE sits behind an Akamai WAF, so we fetch via:
 #   1. Official equity-master CSV (api.bseindia.com) — needs a browser TLS
 #      fingerprint (curl_cffi); plain requests gets 403 / soft-200 homepage
-#   2. GitHub mirrors of the BSE scrip list (fallback, can be stale)
-#   3. NSE CSV as proxy for dual-listed names (degraded)
-#   4. Static universes (last resort)
+#   2. NSE CSV as proxy for dual-listed names (degraded)
+#   3. Static universes (last resort)
 
 # Gate above the NSE-proxy degraded count (~2,600) but below real BSE stock
-# lists (official ~4,800, mirror ~3,900) so partial sources can't masquerade.
+# lists (~4,800) so partial sources can't masquerade.
 _BSE_FULL_LIST_MIN = 3500
 
 # (sic) LitsOfScripCSVDownload is BSE's actual spelling.
@@ -324,14 +323,72 @@ _BSE_MASTER_HEADERS = {
     "sec-fetch-dest": "empty",
 }
 
-BSE_CSV_MIRRORS = [
-    # Full BSE scrip master (Security Code / Security Id / Status / ISIN).
-    # Active 5xxxxx codes = mainboard+SME equities (~5,800); we filter those.
-    # NOTE: this snapshot goes stale (misses recent IPOs) — backup only.
-    "https://raw.githubusercontent.com/riyaz-ali/bhav-copy/master/pipeline/bse_listed_companies.csv",
-]
-
 NSE_CSV_URL = "https://archives.nseindia.com/content/equities/EQUITY_L.csv"
+_BSE_SCRIP_TTL_SECONDS = 24 * 3600
+_bse_scrip_codes: dict[str, str] = {}
+_bse_scrip_loaded = False
+
+
+def _save_bse_scrip_codes(codes: dict[str, str]) -> None:
+    """Persist Security Id -> BSE Security Code mapping in memory + sqlite kv."""
+    global _bse_scrip_codes, _bse_scrip_loaded
+    if not codes:
+        return
+    with _cache_lock:
+        _bse_scrip_codes = dict(codes)
+        _bse_scrip_loaded = True
+    try:
+        db.kv_put_json(
+            "bse_scrip_codes",
+            "map",
+            codes,
+            expires=time.time() + _BSE_SCRIP_TTL_SECONDS,
+        )
+    except Exception as e:
+        logger.debug("BSE scrip code cache save failed: %s", e)
+
+
+def _ensure_bse_scrip_codes_loaded() -> None:
+    global _bse_scrip_codes, _bse_scrip_loaded
+    with _cache_lock:
+        if _bse_scrip_loaded:
+            return
+    try:
+        loaded = db.kv_get_json("bse_scrip_codes", "map")
+    except Exception as e:
+        # Leave unloaded so a transient db error doesn't disable lookups for
+        # the rest of the process — the next call retries.
+        logger.debug("BSE scrip code cache load failed: %s", e)
+        return
+    if isinstance(loaded, dict):
+        cleaned = {
+            str(k).strip().upper(): str(v).strip()
+            for k, v in loaded.items()
+            if k and v
+        }
+        with _cache_lock:
+            _bse_scrip_codes = cleaned
+            _bse_scrip_loaded = True
+        return
+    with _cache_lock:
+        _bse_scrip_loaded = True
+
+
+def get_bse_scrip_codes() -> dict[str, str]:
+    """Return cached Security Id -> BSE 6-digit Security Code mapping (no network)."""
+    _ensure_bse_scrip_codes_loaded()
+    with _cache_lock:
+        return dict(_bse_scrip_codes)
+
+
+def get_bse_scrip_code(ticker: str) -> str | None:
+    """Look up a ticker's cached 6-digit BSE Security Code (returns None if unknown)."""
+    norm = str(ticker or "").strip().upper()
+    if not norm:
+        return None
+    _ensure_bse_scrip_codes_loaded()
+    with _cache_lock:
+        return _bse_scrip_codes.get(norm)
 
 
 def _is_equity_row(status: str, isin: str) -> bool:
@@ -341,11 +398,11 @@ def _is_equity_row(status: str, isin: str) -> bool:
     return status.strip().lower() == "active" and isin.strip().startswith("INE")
 
 
-def _parse_bse_master_csv(text: str) -> list[str]:
-    """Official BSE equity-master CSV -> Active equity symbols.
+def _parse_bse_master_rows(text: str) -> tuple[list[str], dict[str, str]]:
+    """Parse official BSE equity-master CSV into (symbols, scrip_code_map).
 
     Preference shares / '-' instruments (non-Equity rows) are dropped
-    too; the scanner wants names Yahoo can serve as <id>.BO.
+    too; the scanner wants names Yahoo can serve as <id>.BO or <code>.BO.
     """
     import csv
     import io
@@ -353,17 +410,29 @@ def _parse_bse_master_csv(text: str) -> list[str]:
     if not text.lstrip().startswith("Security Code"):
         raise ValueError(f"unexpected BSE master body: {text[:80]!r}")
     symbols: list[str] = []
+    scrip_codes: dict[str, str] = {}
     for row in csv.DictReader(io.StringIO(text)):
         if row.get("Instrument", "").strip().lower() != "equity":
             continue
         if not _is_equity_row(row.get("Status", ""), row.get("ISIN No", "")):
             continue
+        code = row.get("Security Code", "").strip()
+        if code and not code.startswith("5"):
+            continue
         sym = row.get("Security Id", "").strip().upper().strip("*")
         if sym and not sym.isdigit() and len(sym) <= 20 and " " not in sym:
             symbols.append(sym)
+            if code.isdigit():
+                scrip_codes[sym] = code
     if not symbols:
         raise ValueError("BSE master parsed to zero active equities")
-    return sorted(set(symbols))
+    return sorted(set(symbols)), scrip_codes
+
+
+def _parse_bse_master_csv(text: str) -> list[str]:
+    """Official BSE equity-master CSV -> Active equity symbols."""
+    symbols, _ = _parse_bse_master_rows(text)
+    return symbols
 
 
 def _fetch_bse_via_api() -> list[str]:
@@ -371,8 +440,7 @@ def _fetch_bse_via_api() -> list[str]:
 
     Akamai blocks plain-requests fingerprints (403 / soft-200 homepage);
     a curl_cffi Chrome impersonation plus one warm-up hit on the www
-    homepage passes. Missing curl_cffi or a blocked body degrades to
-    the mirror chain downstream.
+    homepage passes. Missing curl_cffi or a blocked body degrades downstream.
     """
     try:
         from curl_cffi import requests as crequests
@@ -388,71 +456,16 @@ def _fetch_bse_via_api() -> list[str]:
         timeout=25,
     )
     resp.raise_for_status()
-    return _parse_bse_master_csv(resp.text)
-
-
-def _fetch_bse_via_csv_mirror() -> list[str]:
-    """Fetch BSE symbols from GitHub CSV mirrors."""
-    import csv
-    import io
-
-    import requests
-
-    for url in BSE_CSV_MIRRORS:
-        try:
-            resp = requests.get(url, timeout=12)
-            resp.raise_for_status()
-            text = resp.text
-            reader = csv.DictReader(io.StringIO(text))
-            # Try common column names: SYMBOL, Symbol, Scrip Code, Security Code
-            col = None
-            if reader.fieldnames:
-                for cand in [
-                    "Security Id",  # BSE scrip short symbol (riyaz-ali CSV)
-                    "SYMBOL",
-                    "Symbol",
-                    "symbol",
-                    "Scrip Code",
-                    "Security Code",
-                    "SC_CODE",
-                ]:
-                    if cand in reader.fieldnames:
-                        col = cand
-                        break
-                if col is None:
-                    col = reader.fieldnames[0]
-            symbols = []
-            # Need to re-read after sniffing header
-            reader = csv.DictReader(io.StringIO(text))
-            for row in reader:
-                # Full scrip masters carry debt/fund/delisted rows; keep only
-                # Active equities with an INE ISIN (BSE equity codes 5xxxxx).
-                if not _is_equity_row(
-                    str(row.get("Status", "")), str(row.get("ISIN No", ""))
-                ):
-                    continue
-                code = str(row.get("Security Code", "")).strip()
-                if code and not code.startswith("5"):
-                    continue
-                sym = str(row.get(col, "")).strip().upper().strip("*")
-                if sym and not sym.isdigit() and len(sym) <= 20 and " " not in sym:
-                    # Some CSVs include .BO suffix or extra spaces
-                    sym = sym.replace(".BO", "").replace(".NS", "").strip()
-                    if sym:
-                        symbols.append(sym)
-            if len(symbols) >= _BSE_FULL_LIST_MIN:
-                return sorted(set(symbols))
-            if symbols:
-                logger.info(
-                    "BSE CSV mirror %s returned only %d symbols (<%d) — rejecting partial list",
-                    url,
-                    len(symbols),
-                    _BSE_FULL_LIST_MIN,
-                )
-        except Exception as e:
-            logger.info("BSE CSV mirror failed %s: %s", url, e)
-            continue
-    return []
+    symbols, scrip_codes = _parse_bse_master_rows(resp.text)
+    if len(symbols) < _BSE_FULL_LIST_MIN:
+        # Never let a truncated master overwrite the full scrip-code map
+        # before the caller rejects the partial symbol list.
+        raise ValueError(
+            f"partial BSE master returned only {len(symbols)} symbols "
+            f"(<{_BSE_FULL_LIST_MIN})"
+        )
+    _save_bse_scrip_codes(scrip_codes)
+    return symbols
 
 
 def _fetch_nse_via_csv() -> list[str]:
@@ -533,11 +546,6 @@ def fetch_bse_all_live() -> list[str]:
                 return syms
         except Exception as e:
             logger.info("BSE API failed: %s", e)
-        # Try CSV mirrors (rejects partial lists internally)
-        syms = _fetch_bse_via_csv_mirror()
-        if len(syms) >= _BSE_FULL_LIST_MIN:
-            logger.info("BSE CSV mirror returned %d symbols", len(syms))
-            return syms
         # NSE CSV as proxy — covers only dual-listed names, BSE-only lost
         syms = _fetch_nse_via_csv()
         if syms:
@@ -557,7 +565,7 @@ def fetch_all_market_symbols() -> list[str]:
 
     Combines:
       - NSE mainboard + SME + all indices (via nselib / CSV)
-      - BSE all Active (via BSE API / CSV mirrors)
+      - BSE all Active (via official BSE API)
     Deduplicates (dual-listed) and caches 4h. Falls back to static
     NIFTY_BROAD (~207) if live fetch fails, so scan never breaks.
     """

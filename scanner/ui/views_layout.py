@@ -538,6 +538,30 @@ class LayoutViewMixin:
             if isinstance(item.content, ft.Text):
                 item.content.color = c["text"] if shown else c["text_faint"]
 
+    def _on_search_focus(self, _e=None):
+        self._input_focused = True
+        self._apply_search_focus(True)
+
+    def _on_search_blur(self, _e=None):
+        self._input_focused = False
+        self._apply_search_focus(False)
+
+    def _apply_search_focus(self, focused: bool):
+        """Emerald ring on the search pill while the ticker filter is focused."""
+        box = getattr(self, "search_box", None)
+        if box is None:
+            return
+        box.shadow = (
+            glow(self.theme_colors["glow_emerald"], blur=14, spread=-2)
+            if focused
+            else None
+        )
+        try:
+            box.update()
+        except Exception:
+            # Headless unit-test apps have no live page to push to.
+            logger.debug("Search focus update skipped", exc_info=True)
+
     def _build_main_area(self) -> ft.Container:
         c = self.theme_colors
         self.topbar_title = ft.Text(
@@ -565,10 +589,17 @@ class LayoutViewMixin:
                 height=28,
                 on_click=lambda e: self._clear_search_filter(),
             ),
+            cursor_color=c["green"],
+            selection_color=ft.Colors.with_opacity(0.3, c["green"]),
             content_padding=_padding_only(left=10, top=4, bottom=4),
             on_change=self._on_search_change,
-            on_focus=lambda e: setattr(self, "_input_focused", True),
-            on_blur=lambda e: setattr(self, "_input_focused", False),
+            on_focus=self._on_search_focus,
+            on_blur=self._on_search_blur,
+        )
+        self.search_box = ft.Container(
+            content=self.search_entry,
+            border_radius=18,
+            animate=None if self._motion_reduced() else ANIM_FAST,
         )
 
         self.html_btn = ft.IconButton(
@@ -601,7 +632,7 @@ class LayoutViewMixin:
                 controls=[
                     self.topbar_title,
                     ft.Container(width=12),
-                    self.search_entry,
+                    self.search_box,
                     ft.Container(expand=True),
                     self.html_btn,
                     self.csv_btn,

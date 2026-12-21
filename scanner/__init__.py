@@ -2,6 +2,8 @@
 HMAxEMA Stock Scanner — Indian Market Screener
 """
 
+__version__ = "1.0.0"
+
 import logging
 import sys
 
