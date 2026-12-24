@@ -905,12 +905,14 @@ def test_bearish_crossover_detection_and_sell_signal():
     assert scored["sell_missing"] == []
 
 
-def test_bullish_candle_strict_green_pattern_mode():
-    """require_green + require_pattern rejects bare green bars and red hammers."""
-    green_engulfing = _last2_df(98.0, 108.0, 97.0, 107.0)
+def test_bullish_candle_require_green_rejects_red_and_doji():
+    """require_green=True passes any green bar and rejects red hammers and dojis."""
     plain_green = _last2_df(100.0, 110.0, 99.0, 102.0)
+    green_engulfing = _last2_df(98.0, 108.0, 97.0, 107.0)
     red_hammer = _last2_df(101.0, 102.0, 90.0, 98.0)
+    flat_doji = _last2_df(100.0, 101.0, 99.0, 100.0)
 
-    assert scoring.bullish_candle(green_engulfing, require_green=True, require_pattern=True)
-    assert not scoring.bullish_candle(plain_green, require_green=True, require_pattern=True)
-    assert not scoring.bullish_candle(red_hammer, require_green=True, require_pattern=True)
+    assert scoring.bullish_candle(plain_green, require_green=True)
+    assert scoring.bullish_candle(green_engulfing, require_green=True)
+    assert not scoring.bullish_candle(red_hammer, require_green=True)
+    assert not scoring.bullish_candle(flat_doji, require_green=True)

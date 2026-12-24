@@ -151,11 +151,12 @@ class TestBullishCandleFilterGate:
         assert out is not None
         assert reason == "Bull"
 
-    def test_filters_plain_green_candle_without_pattern(self, monkeypatch):
-        """Bullish + Candle requires a recognized green candle pattern, not bare green."""
+    def test_passes_with_buy_signal_and_plain_green_candle(self, monkeypatch):
+        """Bullish + Candle passes with Bull cross + Buy signal + latest green bar."""
         df = _last2_df(100.0, 110.0, 99.0, 102.0)
         out, reason = self._score(df, "Bullish + Candle", monkeypatch)
-        assert (out, reason) == (None, "filtered")
+        assert out is not None
+        assert reason == "Bull"
 
     def test_filters_bullish_only_and_candle_without_buy_signal(self, monkeypatch):
         """Both Bullish Only and Bullish + Candle require entry_signal (Buy signal)."""

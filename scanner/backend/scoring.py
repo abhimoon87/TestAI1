@@ -481,18 +481,12 @@ def bullish_candle_pattern(df: pd.DataFrame) -> str | None:
     return None
 
 
-def bullish_candle(
-    df: pd.DataFrame,
-    *,
-    require_green: bool = False,
-    require_pattern: bool = False,
-) -> bool:
+def bullish_candle(df: pd.DataFrame, *, require_green: bool = False) -> bool:
     """Latest-bar bullish confirmation for the "Bullish + Candle" filter.
 
-    By default, True for any green candle (close > open) OR a recognized
-    bullish pattern. Set ``require_green=True`` to reject red-bodied hammers
-    or non-green dojis, and ``require_pattern=True`` to require one of the
-    recognized patterns rather than a bare green bar. Degenerate/NaN bars are False.
+    With ``require_green=True``, requires the current latest candle itself to
+    close green (``close > open``), rejecting red bars, red hammers, and
+    non-green dojis. By default, accepts any green bar or bullish pattern.
     """
     if df is None or len(df) < 1:
         return False
@@ -500,11 +494,9 @@ def bullish_candle(
         green = float(df["close"].iloc[-1]) > float(df["open"].iloc[-1])
     except (KeyError, IndexError, TypeError, ValueError):
         return False
-    if require_green and not green:
-        return False
-    if bullish_candle_pattern(df) is not None:
-        return True
-    return False if require_pattern else green
+    if require_green:
+        return green
+    return green or bullish_candle_pattern(df) is not None
 
 
 # ══════════════════════════════════════════════════════════════════════════════

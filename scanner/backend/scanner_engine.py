@@ -219,7 +219,7 @@ def _score_ticker_v4(
         if trend_filter in _BULLISH_FILTERS and v4.get("state") != "TRIGGERED":
             return None, "filtered"
         if trend_filter == "Bullish + Candle" and not bullish_candle(
-            df, require_green=True, require_pattern=True
+            df, require_green=True
         ):
             return None, "filtered"
         if is_large:
@@ -323,7 +323,7 @@ def _score_ticker(
         if trend_filter == "Bearish Only" and direction != "Bear":
             return None, "filtered"
         if trend_filter == "Bullish + Candle" and not bullish_candle(
-            df, require_green=True, require_pattern=True
+            df, require_green=True
         ):
             return None, "filtered"
         # Skip fundamentals/enrichment in fast mode phase 1 (large universes
