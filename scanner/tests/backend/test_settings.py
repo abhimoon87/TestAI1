@@ -360,3 +360,66 @@ def test_setup_api_keys_permanent_instructions_include_all_keys(monkeypatch):
     ):
         assert f"$env:{key}" in text
         assert f"export {key}" in text
+
+
+def test_negative_cache_ttl_zero_and_fractional_persist(tmp_path, monkeypatch):
+    """0 disables negative caching and fractional TTLs are not truncated to int."""
+    settings_file = tmp_path / "settings.json"
+    monkeypatch.setattr(store_mod, "SETTINGS_FILE", str(settings_file))
+
+    s = store_mod.load_settings()
+    s["negative_cache_ttl_hours"] = 0
+    store_mod.save_settings(s)
+    assert store_mod.load_settings()["negative_cache_ttl_hours"] == 0.0
+
+    s["negative_cache_ttl_hours"] = 0.5
+    store_mod.save_settings(s)
+    assert store_mod.load_settings()["negative_cache_ttl_hours"] == 0.5
+
+
+def test_sanitize_drops_out_of_range_setting_bounds(tmp_path, monkeypatch):
+    """Out-of-range integer/float values fall back to DEFAULT_SETTINGS."""
+    settings_file = tmp_path / "settings.json"
+    settings_file.write_text(
+        json.dumps(
+            {
+                "fast_ma_len": 1,
+                "negative_cache_ttl_hours": -5,
+                "stale_member_max_age_days": 2,
+                "vp_weekly_lookback": 0,
+            }
+        ),
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(store_mod, "SETTINGS_FILE", str(settings_file))
+    reloaded = store_mod.load_settings()
+    assert reloaded["fast_ma_len"] == store_mod.DEFAULT_SETTINGS["fast_ma_len"]
+    assert (
+        reloaded["negative_cache_ttl_hours"]
+        == store_mod.DEFAULT_SETTINGS["negative_cache_ttl_hours"]
+    )
+    assert (
+        reloaded["stale_member_max_age_days"]
+        == store_mod.DEFAULT_SETTINGS["stale_member_max_age_days"]
+    )
+    assert (
+        reloaded["vp_weekly_lookback"]
+        == store_mod.DEFAULT_SETTINGS["vp_weekly_lookback"]
+    )
+
+
+def test_settings_ui_spec_matches_active_backend_keys():
+    """Settings UI fields correspond to real DEFAULT_SETTINGS keys."""
+    from scanner.ui.views_settings import SettingsViewMixin
+
+    keys = [
+        key for _, fields in SettingsViewMixin._SETTINGS_SPEC for key, *_ in fields
+    ]
+    assert all(k in store_mod.DEFAULT_SETTINGS for k in keys)
+    assert "vp_weekly_lookback" in keys
+    assert "vp_lookback" not in keys
+    assert {
+        "hp_freshness_max_bars",
+        "hp_volume_confirmation",
+        "hp_counter_signal_penalty",
+    }.issubset(keys)

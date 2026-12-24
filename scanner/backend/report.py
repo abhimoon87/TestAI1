@@ -634,6 +634,9 @@ def _css_block() -> str:
                  background: linear-gradient(180deg, #6ee7b7 0%, #34d399 42%, #10b981 100%);
                  box-shadow: inset 0 1px 0 rgba(255,255,255,0.55), inset 0 -3px 8px rgba(4,21,15,0.20),
                              0 4px 14px rgba(16,185,129,0.32); }
+    .entry.sell { color: #2a0606; font-weight: 800; letter-spacing: 0.07em;
+                  background: linear-gradient(180deg, #fca5a5 0%, #f87171 45%, #ef4444 100%);
+                  box-shadow: inset 0 1px 0 rgba(255,255,255,0.45), 0 4px 14px rgba(239,68,68,0.28); }
     .price { font-size: 12.5px; font-weight: 700; font-family: var(--mono); letter-spacing: -0.02em; }
     .bull { color: var(--green); font-weight: 600; }
     .bear { color: var(--red); font-weight: 600; }
@@ -1920,6 +1923,7 @@ def _result_row_html(
     above = score >= threshold
     rating = str(r.get("combined_rating") or "POOR")
     entry = bool(r.get("entry_signal"))
+    sell = bool(r.get("sell_signal"))
     ma_text, ma_role = ma_chip(r)
     ma_cls = {"green": "ma-cross", "lime": "ma-bull", "red": "ma-bear"}[ma_role]
     above_poc = bool(r.get("above_poc"))
@@ -1946,7 +1950,8 @@ def _result_row_html(
         else "rval-off"
     )
     ticker_cls = "ticker above" if above else "ticker"
-    entry_cls = "entry yes" if entry else "entry"
+    entry_cls = "entry yes" if entry else ("entry sell" if sell else "entry")
+    entry_label = "YES" if entry else ("SELL" if sell else "--")
     poc_cls = "poc-above" if above_poc else "poc-below"
     bothma_cls = "bothma-yes" if both_ma else "bothma-no"
 
@@ -1965,7 +1970,7 @@ def _result_row_html(
             data-ma-bull="{"true" if r.get("ma_bullish") else "false"}"
             data-above-poc="{"true" if above_poc else "false"}"
             data-both-ma="{"true" if both_ma else "false"}"
-            data-crossed="{"true" if r.get("ma_crossed_above") else "false"}"
+            data-crossed="{"true" if (r.get("ma_crossed_above") or r.get("ma_crossed_below")) else "false"}"
             data-entry="{"true" if entry else "false"}"
             data-ticker="{_html.escape(ticker)}"
             data-score="{float(score):g}"
@@ -1979,7 +1984,7 @@ def _result_row_html(
             <td class="{ticker_cls}" onclick="toggleNews('{_news_id(ticker)}')">{_html.escape(ticker)}<button type="button" class="copy-t" onclick="copyTicker(event,this)" title="Copy ticker">⧉</button></td>
             <td class="score s-{_score_class(score)}">{score:.0f}</td>
             <td class="rating r-{rating.lower()}">{_html.escape(rating)}</td>
-            <td class="{entry_cls}">{"YES" if entry else "--"}</td>
+            <td class="{entry_cls}">{entry_label}</td>
             <td class="num price">{_format_close(r.get("close"))}</td>
             <td class="{ma_cls}">{_html.escape(ma_text)}</td>
             <td class="{poc_cls}">{"Above" if above_poc else "Below"}</td>

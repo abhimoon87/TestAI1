@@ -137,9 +137,14 @@ class ExportViewMixin:
                     for i, r in enumerate(results_snapshot, 1):
                         sideways_reasons = ", ".join(r.get("sideways_reasons", []))
                         ma_signal = "Bull" if r.get("ma_bullish") else "Bear"
-                        if r.get("ma_crossed_above"):
+                        if r.get("ma_bullish") and r.get("ma_crossed_above"):
                             bars = r.get("crossover_bars_ago")
                             ma_signal += f" (x{bars}b)" if bars is not None else " (x)"
+                        elif not r.get("ma_bullish") and r.get("ma_crossed_below"):
+                            b_bars = r.get("bear_crossover_bars_ago")
+                            ma_signal += (
+                                f" (x{b_bars}b)" if b_bars is not None else " (x)"
+                            )
                         poc = (
                             f"Above ({r.get('vp_poc', '—')})"
                             if r.get("above_poc")

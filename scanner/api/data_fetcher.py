@@ -395,12 +395,14 @@ _neg_cache_skips_lock = threading.Lock()
 
 
 def set_negative_cache_ttl_hours(hours: float | None) -> None:
-    """Override the expiry window (hours); None restores the default."""
+    """Override the expiry window (hours); <= 0 disables, None restores default."""
     global _negative_cache_ttl_hours
     with _negative_lock:
-        _negative_cache_ttl_hours = (
-            max(0.5, float(hours)) if hours else NEGATIVE_CACHE_TTL_HOURS
-        )
+        if hours is None:
+            _negative_cache_ttl_hours = NEGATIVE_CACHE_TTL_HOURS
+        else:
+            val = float(hours)
+            _negative_cache_ttl_hours = 0.0 if val <= 0 else max(0.5, val)
 
 
 def negative_cache_ttl_hours() -> float:

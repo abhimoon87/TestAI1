@@ -289,6 +289,7 @@ class DetailViewMixin:
         total = _score_of(row)
         rating = row.get("combined_rating", "POOR")
         entry = bool(row.get("entry_signal"))
+        sell = bool(row.get("sell_signal"))
         ml_sector = str(row.get("_ml_sector") or "").strip()
 
         # ── Header with back button ──────────────────────────────────
@@ -344,13 +345,17 @@ class DetailViewMixin:
                     ),
                     ft.Container(
                         content=ft.Text(
-                            "ENTRY" if entry else "NO ENTRY",
+                            "ENTRY" if entry else ("SELL" if sell else "NO ENTRY"),
                             size=11,
                             weight=ft.FontWeight.BOLD,
-                            color=c["green"] if entry else c["text_dim"],
+                            color=c["green"]
+                            if entry
+                            else (c["red"] if sell else c["text_dim"]),
                         ),
-                        bgcolor=ft.Colors.with_opacity(0.12, c["green"])
-                        if entry
+                        bgcolor=ft.Colors.with_opacity(
+                            0.12, c["green"] if entry else c["red"]
+                        )
+                        if (entry or sell)
                         else None,
                         border_radius=RADIUS_SM,
                         padding=_padding_only(left=8, right=8, top=3, bottom=3),

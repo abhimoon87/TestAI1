@@ -76,3 +76,16 @@ def test_math_inf_trend_formats():
     row = {"trend": math.inf}
     reasons = build_trade_reasons(row)
     assert any("trend score" in r for r in reasons)
+
+
+def test_sell_signal_and_candle_pattern_reasons():
+    buy_reasons = build_trade_reasons(
+        {"entry_signal": True, "crossover_bars_ago": 1, "candle_pattern": "morning_star"}
+    )
+    assert any("bullish crossover (1 bar ago)" in r for r in buy_reasons)
+    assert any("morning star" in r for r in buy_reasons)
+
+    sell_reasons = build_trade_reasons(
+        {"entry_signal": False, "sell_signal": True, "bear_crossover_bars_ago": 2}
+    )
+    assert any("bearish crossover (2 bars ago)" in r for r in sell_reasons)

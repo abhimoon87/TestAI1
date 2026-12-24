@@ -190,12 +190,20 @@ class TestBuildSettingsView:
             "membership": {},
             "annotated": [],
         }
-        monkeypatch.setattr(audit_mod, "audit_stale_members", lambda t: fake_res)
+        captured = {}
+
+        def fake_audit(t, max_age_days=45.0):
+            captured["max_age_days"] = max_age_days
+            return fake_res
+
+        monkeypatch.setattr(audit_mod, "audit_stale_members", fake_audit)
         app = _make_app()
+        app.settings["stale_member_max_age_days"] = 21.0
 
         res, report = app._audit_report("NIFTY 50")
 
         assert res is fake_res
+        assert captured["max_age_days"] == 21.0
         assert "STALE — NOT ANNOTATED" in report
         assert "XXYYY" in report
 
@@ -490,6 +498,16 @@ class TestMaText:
         assert (
             app._ma_text(_row(ma_crossed_above=True, crossover_bars_ago=10))
             == "v Bear · X10"
+        )
+        assert (
+            app._ma_text(
+                _row(
+                    ma_bullish=False,
+                    ma_crossed_below=True,
+                    bear_crossover_bars_ago=2,
+                )
+            )
+            == "v Bear · X2"
         )
 
     def test_ma_color_uses_theme(self):
@@ -1864,12 +1882,58 @@ class TestSettingsSaveAndCsvExport:
         assert "fast_ma_len" in app._settings_error.value
         assert not saved
 
-        # Accept valid updated value
+        # Accept valid updated value without clobbering sidebar timeframe edits
+        app.timeframe_dd.value = "Weekly"
+        app._on_sidebar_filter_change()
         app._settings_inputs["fast_ma_len"].value = "21"
         app._save_settings_page()
         assert app._settings_error.value == ""
         assert saved["fast_ma_len"] == 21
+        assert saved["timeframe"] == "W"
+        assert app.timeframe_dd.value == "Weekly"
         assert ("Settings saved", "success") in toasts
+
+    def test_show_settings_resets_cancelled_edits_and_start_scan_snapshots(
+        self, monkeypatch
+    ):
+        """Re-opening Settings discards un-saved edits; _start_scan freezes settings."""
+        import threading
+
+        app = _make_app()
+        app._build_ui()
+        app._build_settings_view()
+
+        app._settings_inputs["fast_ma_len"].value = "99"
+        app._show_settings()
+        assert app._settings_inputs["fast_ma_len"].value == str(
+            app.settings["fast_ma_len"]
+        )
+
+        # Sidebar strategy dropdown syncs into Settings on open
+        app.strategy_dd.value = "Weekly V4 Swing"
+        app._on_sidebar_filter_change()
+        app._show_settings()
+        assert app._settings_inputs["strategy"].value == "Weekly V4 Swing"
+
+        # _start_scan passes a frozen snapshot to the worker thread
+        import scanner.ui.views_scan as vs_mod
+
+        monkeypatch.setattr(vs_mod, "save_settings", lambda s: None)
+        launched = {}
+
+        class FakeThread:
+            def __init__(self, target=None, args=(), daemon=False):
+                launched["target"] = target
+                launched["args"] = args
+
+            def start(self):
+                pass
+
+        monkeypatch.setattr(threading, "Thread", FakeThread)
+        app.threshold_slider.value = 65
+        app._start_scan()
+        app.settings["min_score"] = 10.0  # mutate after start
+        assert launched["args"][0]["min_score"] == 65.0
 
     def test_export_csv_creates_file_in_reports_dir(self, monkeypatch, tmp_path):
         import csv
@@ -1911,3 +1975,18 @@ class TestSettingsSaveAndCsvExport:
         app._run_stale_audit()
         assert wait_until(lambda: not getattr(app, "stale_audit_running", False))
         assert seen == ["S&P 500"]
+
+    def test_sell_signal_renders_red_sell_badge_and_tooltip(self):
+        """ENTRY column shows SELL in red when sell_signal is active."""
+        from scanner.ui.views_results import _entry_cell_tooltip
+
+        app = _make_app()
+        r = _row(
+            entry_signal=False,
+            sell_signal=True,
+            ma_bullish=False,
+            trend_dir="Bear",
+        )
+        specs = app._row_specs(r, 1, app.theme_colors, 50)
+        assert specs[4] == ("SELL", app.theme_colors["red"])
+        assert "SELL signal" in (_entry_cell_tooltip(r) or "")

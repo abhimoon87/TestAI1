@@ -277,16 +277,24 @@ class LayoutViewMixin:
         )
 
         self.timeframe_dd = self._styled_dropdown(
-            ["Daily", "Weekly", "Monthly"], "Daily"
+            ["Daily", "Weekly", "Monthly"],
+            "Daily",
+            on_select=self._on_sidebar_filter_change,
         )
         self.strategy_dd = self._styled_dropdown(
-            ["Daily Screener", "Weekly V4 Swing"], "Daily Screener"
+            ["Daily Screener", "Weekly V4 Swing"],
+            "Daily Screener",
+            on_select=self._on_sidebar_filter_change,
         )
         self.period_dd = self._styled_dropdown(
-            ["6 Months", "1 Year", "2 Years"], "1 Year"
+            ["6 Months", "1 Year", "2 Years"],
+            "1 Year",
+            on_select=self._on_sidebar_filter_change,
         )
         self.trend_filter_dd = self._styled_dropdown(
-            ["All", "Bullish Only", "Bearish Only", "Bullish + Candle"], "All"
+            ["All", "Bullish Only", "Bearish Only", "Bullish + Candle"],
+            "All",
+            on_select=self._on_sidebar_filter_change,
         )
         self.rating_filter_dd = self._styled_dropdown(
             ["All", "Excellent", "Good", "Moderate", "Poor"],

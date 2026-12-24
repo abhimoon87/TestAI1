@@ -391,14 +391,25 @@ class ScannerApp(
         lbl = getattr(self, "topbar_title", None)
         if lbl is not None:
             lbl.value = "Settings"
-        # Strategy lives in the sidebar too — re-sync this page's dropdown
-        # from the saved setting before showing (the page is built once).
-        ctrl = getattr(self, "_settings_inputs", {}).get("strategy")
-        if ctrl is not None:
-            ctrl.value = STRATEGY_LABELS.get(
-                str(self.settings.get("strategy", "daily_screener")),
-                "Daily Screener",
-            )
+        # Re-sync all Settings controls from saved settings so Cancel discards
+        # unsaved edits and sidebar strategy switches carry over cleanly.
+        for key, ctrl in getattr(self, "_settings_inputs", {}).items():
+            kind = getattr(ctrl, "_settings_kind", None)
+            if kind == "bool":
+                ctrl.value = bool(self.settings.get(key, False))
+            elif kind == "strategy":
+                ctrl.value = STRATEGY_LABELS.get(
+                    str(self.settings.get(key, "daily_screener")),
+                    "Daily Screener",
+                )
+            elif kind in ("ma_type", "entry_mode"):
+                fallback = "HMA" if kind == "ma_type" else "classic"
+                ctrl.value = str(self.settings.get(key, fallback))
+            else:
+                ctrl.value = str(self.settings.get(key, ""))
+        err = getattr(self, "_settings_error", None)
+        if err is not None:
+            err.value = ""
         # Overlay on — dashboard stays visible and laid out underneath.
         self.settings_view.visible = True
         self._fade_view_in(self.settings_view)
@@ -907,6 +918,8 @@ class ScannerApp(
 
     def _on_universe_change(self, _e, *, update: bool = True):
         choice = self.universe_dd.value or profile().default_universe
+        if getattr(self, "settings", None) is not None:
+            self.settings["universe"] = choice
         try:
             base = len(UNIVERSES.get(choice, []))
         except Exception:
@@ -1007,8 +1020,15 @@ class ScannerApp(
             except Exception:
                 logger.info("Toast display failed after watchlist error", exc_info=True)
 
+    def _on_sidebar_filter_change(self, _e=None):
+        """Keep self.settings aligned with sidebar control changes."""
+        if getattr(self, "timeframe_dd", None) is not None:
+            self.settings = self._collect_settings()
+
     def _on_threshold_change(self, _e):
         val = self.threshold_slider.value
+        if getattr(self, "settings", None) is not None:
+            self.settings["min_score"] = float(val)
         self.threshold_label.value = f"{int(val)}+"
         # Label repaint now (cheap); the full refilter+rebuild is debounced so
         # a slider drag doesn't sort/render the grid on every tick. The old

@@ -970,6 +970,19 @@ class TestNegativeCache:
             == data_fetcher.NEGATIVE_CACHE_TTL_HOURS
         )
 
+    def test_zero_ttl_disables_negative_cache(self):
+        """Setting TTL to 0 disables negative-cache hits without reverting to 24h."""
+        data_fetcher._negative_cache_update(marks=["ZERO1"])
+        data_fetcher.set_negative_cache_ttl_hours(0)
+        assert data_fetcher.negative_cache_ttl_hours() == 0.0
+        assert not data_fetcher._negative_cache_contains("ZERO1")
+
+        data_fetcher.set_negative_cache_ttl_hours(None)
+        assert (
+            data_fetcher.negative_cache_ttl_hours()
+            == data_fetcher.NEGATIVE_CACHE_TTL_HOURS
+        )
+
     def test_skip_count_reset_and_accumulate(self):
         """The per-scan skip counter resets and only accumulates positive skips."""
         data_fetcher.reset_negative_cache_skip_count()

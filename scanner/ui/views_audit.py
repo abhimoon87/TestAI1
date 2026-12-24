@@ -23,7 +23,10 @@ class AuditViewMixin:
         from ..shared.universes import UNIVERSES
 
         tickers = list(UNIVERSES.get(universe, []))
-        res = audit_stale_members(tickers)
+        max_age = float(
+            getattr(self, "settings", {}).get("stale_member_max_age_days", 45.0)
+        )
+        res = audit_stale_members(tickers, max_age_days=max_age)
         return res, format_report(res)
 
     def _audit_fixable(self, res: dict) -> bool:

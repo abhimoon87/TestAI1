@@ -474,6 +474,48 @@ class TestEntryGates:
         eng._try_entries(stock.df.index[FRI])
         assert not eng.positions
 
+    def test_min_score_sets_score_threshold_when_omitted(self):
+        assert V2Engine({"min_score": 75.0}).settings["score_threshold"] == 75.0
+        assert (
+            V2Engine({"min_score": 75.0, "score_threshold": 60.0}).settings[
+                "score_threshold"
+            ]
+            == 60.0
+        )
+
+    def test_min_adx_entry_blocks_weak_adx(self, score_stub):
+        eng, stock = self._setup(score_stub, min_adx_entry=80.0)
+        stock.adx_val = pd.Series(
+            np.full(len(stock.df), 25.0), index=stock.df.index
+        )
+        self._plant(eng, stock, FRI)
+        g, sr = eng._entry_gates(stock, FRI, eng._pending["TEST"], True)
+        assert sr is None
+        assert g["adx"] is False
+
+    def test_custom_entry_mode_enforces_hp_freshness_gate(self, score_stub):
+        eng, stock = self._setup(
+            score_stub,
+            entry_mode="custom",
+            hp_freshness_max_bars=1,
+            hp_volume_confirmation=False,
+        )
+        self._plant(eng, stock, FRI, w_offset=2)
+        g, sr = eng._entry_gates(stock, FRI, eng._pending["TEST"], True)
+        assert sr is None
+        assert g["hp"] is False
+
+        eng_ok, stock_ok = self._setup(
+            score_stub,
+            entry_mode="custom",
+            hp_freshness_max_bars=2,
+            hp_volume_confirmation=False,
+        )
+        self._plant(eng_ok, stock_ok, FRI, w_offset=2)
+        g_ok, sr_ok = eng_ok._entry_gates(stock_ok, FRI, eng_ok._pending["TEST"], True)
+        assert sr_ok is not None
+        assert g_ok["hp"] is True
+
 
 # ══════════════════════════════════════════════════════════════════════════════
 # Stop seeds at fill (chandelier hybrid / rbracket target)

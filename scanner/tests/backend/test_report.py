@@ -1172,3 +1172,22 @@ class TestReportElegance:
             threshold=50.0,
         )
         assert '<div class="sub">1 passed</div>' in no_sector_html
+
+    def test_sell_signal_and_bear_cross_chip_render(self):
+        html = generate_html_report(
+            [
+                _make_score_result(
+                    entry_signal=False,
+                    sell_signal=True,
+                    ma_bullish=False,
+                    ma_crossed_above=False,
+                    ma_crossed_below=True,
+                    bear_crossover_bars_ago=3,
+                    trend_dir="Bear",
+                    trend_color="bear",
+                )
+            ],
+            fetch_news=False,
+        )
+        assert '<td class="entry sell">SELL</td>' in html
+        assert "v Bear · X3" in html

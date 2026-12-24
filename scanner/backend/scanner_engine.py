@@ -33,7 +33,6 @@ from ..api.data_fetcher import (
 from ..api.providers import TIMEOUT as _TIMEOUT
 from ..api.providers import call_with_timeout as _call_with_timeout
 from ..shared.constants import (
-    DIRECTIONAL_TREND_FILTERS,
     ENRICH_OVERALL_TIMEOUT,
     ENRICH_PROVIDER_TIMEOUT,
     ENRICH_TOP_N,
@@ -111,14 +110,43 @@ def _stale_members_message(stale_members: list, max_age_days: int | None = None)
     )
 
 
-def rating_ok_for_trend_filter(trend_filter: str, combined_rating: str | None) -> bool:
-    """Whether a stock with `combined_rating` may be shown under `trend_filter`.
+_BULLISH_FILTERS = ("Bullish Only", "Bullish + Candle")
 
-    Non-directional filters ("All") show every rating; directional filters
-    drop POOR/WEAK-rated stocks. Missing/unknown ratings are kept — never
-    hide data on a defensive default.
+
+def _filter_direction(trend_filter: str) -> str:
+    if trend_filter in _BULLISH_FILTERS:
+        return "bull"
+    if trend_filter == "Bearish Only":
+        return "bear"
+    return "both"
+
+
+def _passes_signal_filter(
+    scores: dict,
+    trend_filter: str,
+    *,
+    allow_score_only_miss: bool = False,
+) -> bool:
+    """Enforce Buy/Sell signal gates matching the active Trend Filter."""
+    if trend_filter in _BULLISH_FILTERS:
+        if scores.get("entry_signal"):
+            return True
+        if allow_score_only_miss:
+            miss = scores.get("entry_missing")
+            return miss is not None and all(m == "score" for m in miss)
+        return False
+    if trend_filter == "Bearish Only":
+        return bool(scores.get("sell_signal"))
+    return True
+
+
+def rating_ok_for_trend_filter(trend_filter: str, combined_rating: str | None) -> bool:
+    """Whether a stock with ``combined_rating`` may be shown under ``trend_filter``.
+
+    Bullish filters drop POOR/WEAK-rated stocks; All and Bearish Only keep them
+    so downtrend crossovers are not hidden for scoring low on bullish metrics.
     """
-    if trend_filter not in DIRECTIONAL_TREND_FILTERS:
+    if trend_filter not in _BULLISH_FILTERS:
         return True
     return (combined_rating or "") not in POOR_RATINGS
 
@@ -137,9 +165,12 @@ def _scan_timeframe(settings: dict, timeframe: str) -> str:
 
 
 def _apply_v4_fields(row: dict, v4: dict) -> None:
-    """Map scan_ticker_v4() output fields onto a scanner result row."""
+    """Map scan_ticker_v4() / scan_bear_v4() output fields onto a scanner result row."""
     state = v4.get("state")
     row["entry_signal"] = state == "TRIGGERED"
+    if state == "SELL":
+        row["sell_signal"] = True
+        row["ma_crossed_below"] = True
     row["entry_missing"] = []  # daily gates don't apply; v4_missing does
     row["state"] = state
     row["v4_note"] = v4.get("note") or ""
@@ -177,10 +208,19 @@ def _score_ticker_v4(
     try:
         if df is None or df.empty:
             return None, "empty"
-        from .backtest_v2 import scan_ticker_v4
+        from .backtest_v2 import scan_bear_v4, scan_ticker_v4
 
-        v4 = scan_ticker_v4(ticker, df, index_df, settings)
+        if trend_filter == "Bearish Only":
+            v4 = scan_bear_v4(ticker, df, settings)
+        else:
+            v4 = scan_ticker_v4(ticker, df, index_df, settings)
         if v4 is None:
+            return None, "filtered"
+        if trend_filter in _BULLISH_FILTERS and v4.get("state") != "TRIGGERED":
+            return None, "filtered"
+        if trend_filter == "Bullish + Candle" and not bullish_candle(
+            df, require_green=True, require_pattern=True
+        ):
             return None, "filtered"
         if is_large:
             enriched = {**settings, **(global_data or {})}
@@ -200,7 +240,10 @@ def _score_ticker_v4(
             return None, "poor_rating"
         _apply_v4_fields(scores, v4)
         scores["ticker"] = ticker
-        direction = "Bull" if scores.get("ma_bullish") else "Bear"
+        if v4.get("state") == "SELL":
+            direction = "Bear"
+        else:
+            direction = "Bull" if scores.get("ma_bullish") else "Bear"
         scores["trend_dir"] = direction
         scores["trend_color"] = direction.lower()
         try:
@@ -270,15 +313,18 @@ def _score_ticker(
             slow_ma_len=settings.get("slow_ma_len", 50),
             crossover_lookback=settings.get("crossover_lookback", 20),
             settings=settings,
+            direction=_filter_direction(trend_filter),
         )
         if filter_result is None:
             return None, "filtered"
         direction = get_direction(filter_result)
-        if trend_filter in ("Bullish Only", "Bullish + Candle") and direction != "Bull":
+        if trend_filter in _BULLISH_FILTERS and direction != "Bull":
             return None, "filtered"
         if trend_filter == "Bearish Only" and direction != "Bear":
             return None, "filtered"
-        if trend_filter == "Bullish + Candle" and not bullish_candle(df):
+        if trend_filter == "Bullish + Candle" and not bullish_candle(
+            df, require_green=True, require_pattern=True
+        ):
             return None, "filtered"
         # Skip fundamentals/enrichment in fast mode phase 1 (large universes
         # attach them later in the top-200 pass and re-score there).
@@ -298,6 +344,10 @@ def _score_ticker(
         )
         if scores is None:
             return None, "no_score"
+        if not _passes_signal_filter(
+            scores, trend_filter, allow_score_only_miss=is_large
+        ):
+            return None, "filtered"
         if not rating_ok_for_trend_filter(trend_filter, scores.get("combined_rating")):
             return None, "poor_rating"
         scores["ticker"] = ticker
@@ -877,14 +927,26 @@ class ScannerEngine:
         )
         self._log("=" * 50)
         self._log(f"Starting scan: {universe} ({len(tickers)} stocks)")
-        self._log(
-            f"Timeframe: {tf_names.get(timeframe, timeframe)} | Period: {period} | Filter: {trend_filter}"
-        )
-        self._log(
-            f"FastMA={settings.get('fast_ma_type', 'HMA')}{settings.get('fast_ma_len', 40)} "
-            f"SlowMA={settings.get('slow_ma_type', 'EMA')}{settings.get('slow_ma_len', 50)} "
-            f"RSI={settings.get('rsi_len', 14)} Threshold={settings.get('min_score', 50)}"
-        )
+        is_v4 = settings.get("strategy") == "weekly_v4_swing"
+        if is_v4:
+            self._log(
+                f"Strategy: Weekly V4 Swing (daily bars) | Period: {period} | Filter: {trend_filter}"
+            )
+            self._log(
+                f"WeeklyTrigger=HMA18/EMA44 ScoreMA={settings.get('fast_ma_type', 'HMA')}"
+                f"{settings.get('fast_ma_len', 40)}/{settings.get('slow_ma_type', 'EMA')}"
+                f"{settings.get('slow_ma_len', 50)} RSI={settings.get('rsi_len', 14)} "
+                f"Threshold={settings.get('min_score', 50)}"
+            )
+        else:
+            self._log(
+                f"Timeframe: {tf_names.get(timeframe, timeframe)} | Period: {period} | Filter: {trend_filter}"
+            )
+            self._log(
+                f"FastMA={settings.get('fast_ma_type', 'HMA')}{settings.get('fast_ma_len', 40)} "
+                f"SlowMA={settings.get('slow_ma_type', 'EMA')}{settings.get('slow_ma_len', 50)} "
+                f"RSI={settings.get('rsi_len', 14)} Threshold={settings.get('min_score', 50)}"
+            )
 
         self._progress(0.0, f"Fetching {index_symbol} index...")
         index_ticker = (
@@ -893,6 +955,21 @@ class ScannerEngine:
         index_df = fetch_index_data(index_ticker, period=period)
         if index_df is not None:
             self._log(f"{index_symbol} index loaded ({len(index_df)} bars)")
+            if not is_v4 and timeframe == "D":
+                need_bars = (
+                    max(
+                        int(settings.get("fast_ma_len", 40)),
+                        int(settings.get("slow_ma_len", 50)),
+                    )
+                    + int(settings.get("crossover_lookback", 20))
+                    + 10
+                )
+                if len(index_df) < need_bars:
+                    self._log(
+                        f"Warning: {period} (~{len(index_df)} bars) is shorter than "
+                        f"required {need_bars} bars for MA+lookback — increase Data Period "
+                        "or reduce MA lengths."
+                    )
         else:
             self._log(f"Warning: {index_symbol} index unavailable, using proxy for RS")
 
@@ -910,6 +987,73 @@ class ScannerEngine:
             )
 
         return tickers, index_df, global_data, is_large
+
+    def _run_phase2_enrichment(
+        self,
+        results: list[dict],
+        batch_data: dict,
+        *,
+        settings: dict,
+        global_data: dict | None,
+        timeframe: str,
+        index_df: Any,
+        trend_filter: str,
+        tally: _ScoreTally,
+        stream: bool,
+    ) -> tuple[list[dict], list[dict]]:
+        """Enrich top-200 rows and re-apply signal/rating gates after re-score."""
+        results.sort(key=lambda x: x.get("total", 0) or 0, reverse=True)
+        top_n = min(ENRICH_TOP_N, len(results))
+        top = results[:top_n]
+        rest = results[top_n:]
+        msg = (
+            f"Enriching top {top_n} of {len(results)}…"
+            if stream
+            else f"Enriching top {top_n} stocks..."
+        )
+        self._progress(0.82, msg)
+        self._log(
+            f"Enriching top {top_n} of {len(results)} with fundamentals/sentiment..."
+        )
+        enriched_top = _enrich_rows_in_place(
+            top,
+            batch_data,
+            settings=settings,
+            global_data=global_data,
+            timeframe=timeframe,
+            index_df=index_df,
+            enrich=self._enrich_with_providers,
+            cancel_event=self._cancel_event,
+            progress_callback=self._progress,
+        )
+        merged = enriched_top + rest
+        if trend_filter not in _BULLISH_FILTERS:
+            return enriched_top, merged
+
+        def _keep(rows: list[dict], *, update_tally: bool) -> list[dict]:
+            kept: list[dict] = []
+            for r in rows:
+                if not rating_ok_for_trend_filter(
+                    trend_filter, r.get("combined_rating")
+                ):
+                    if update_tally:
+                        tally.poor_rating += 1
+                        d = r.get("trend_dir")
+                        if d in tally.directions and tally.directions[d] > 0:
+                            tally.directions[d] -= 1
+                elif not _passes_signal_filter(r, trend_filter):
+                    if update_tally:
+                        tally.filtered += 1
+                        d = r.get("trend_dir")
+                        if d in tally.directions and tally.directions[d] > 0:
+                            tally.directions[d] -= 1
+                else:
+                    kept.append(r)
+            return kept
+
+        kept_all = _keep(merged, update_tally=True)
+        kept_top = _keep(enriched_top, update_tally=False)
+        return kept_top, kept_all
 
     def _finalize_scan(
         self,
@@ -1520,26 +1664,17 @@ class ScannerEngine:
 
             # ── Phase 2: Enrich top 200 for large universes ───────────────
             if is_large and results and not self._cancel_event.is_set():
-                results.sort(key=lambda x: x.get("total", 0) or 0, reverse=True)
-                top_n = min(ENRICH_TOP_N, len(results))
-                top = results[:top_n]
-                rest = results[top_n:]
-                self._progress(0.82, f"Enriching top {top_n} stocks...")
-                self._log(
-                    f"Enriching top {top_n} of {len(results)} with fundamentals/sentiment..."
-                )
-                enriched_top = _enrich_rows_in_place(
-                    top,
+                enriched_top, results = self._run_phase2_enrichment(
+                    results,
                     batch_data,
                     settings=settings,
                     global_data=global_data,
                     timeframe=timeframe,
                     index_df=index_df,
-                    enrich=self._enrich_with_providers,
-                    cancel_event=self._cancel_event,
-                    progress_callback=self._progress,
+                    trend_filter=trend_filter,
+                    tally=tally,
+                    stream=False,
                 )
-                results = enriched_top + rest
 
             self._progress(0.95, "Finalizing scan...")
 
@@ -1777,32 +1912,24 @@ class ScannerEngine:
             # ── Phase 2: Enrich top 200 for large universes (update in place) ─
             t_en = _time.monotonic()
             if is_large and results and not self._cancel_event.is_set():
-                results.sort(key=lambda x: x.get("total", 0) or 0, reverse=True)
-                top_n = min(ENRICH_TOP_N, len(results))
-                top = results[:top_n]
-                rest = results[top_n:]
-                self._progress(0.82, f"Enriching top {top_n} of {len(results)}…")
-                self._log(
-                    f"Enriching top {top_n} of {len(results)} with fundamentals/sentiment..."
-                )
-                enriched_top = _enrich_rows_in_place(
-                    top,
+                enriched_top, results = self._run_phase2_enrichment(
+                    results,
                     batch_data_all,
                     settings=settings,
                     global_data=global_data,
                     timeframe=timeframe,
                     index_df=index_df,
-                    enrich=self._enrich_with_providers,
-                    cancel_event=self._cancel_event,
-                    progress_callback=self._progress,
+                    trend_filter=trend_filter,
+                    tally=tally,
+                    stream=True,
                 )
-                # Merge: enriched top + rest, will trigger UI update
-                results = enriched_top + rest
                 if batch_cb and enriched_top:
                     try:
                         # Send enriched top as update batch — UI will replace existing tickers
                         batch_cb(enriched_top)
-                        self._log(f"Top {top_n} enrichment complete — grid updated")
+                        self._log(
+                            f"Top {min(ENRICH_TOP_N, len(results) + len(enriched_top))} enrichment complete — grid updated"
+                        )
                     except Exception as e:
                         logger.info("on_batch enrichment callback failed: %s", e)
             logger.info("phase=enrich elapsed=%.1fs", _time.monotonic() - t_en)

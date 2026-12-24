@@ -211,14 +211,21 @@ def to_weekly(df: pd.DataFrame) -> pd.DataFrame | None:
 
 
 def detect_crossover(
-    fast_ma: pd.Series, slow_ma: pd.Series, lookback: int = 20
+    fast_ma: pd.Series,
+    slow_ma: pd.Series,
+    lookback: int = 20,
+    *,
+    bearish: bool = False,
 ) -> dict:
     """
     Detect MA crossovers within the last *lookback* bars.
 
+    By default detects bullish crossovers (fast MA crossing above slow MA).
+    Set ``bearish=True`` to detect bearish crossovers (fast crossing below).
+
     Returns:
         {
-            "crossed": bool,           # any bullish crossover found
+            "crossed": bool,           # any matching crossover found
             "bars_ago": int,           # bars since most recent crossover (-1 if none)
             "level": float | None,     # slow MA value at crossover point
             "count": int,              # total crossovers in lookback window
@@ -234,16 +241,10 @@ def detect_crossover(
             break
         fc, fp = fast_ma.iloc[ic], fast_ma.iloc[ip]
         sc, sp = slow_ma.iloc[ic], slow_ma.iloc[ip]
-        if (
-            (
-                not np.isnan(fc)
-                and not np.isnan(fp)
-                and not np.isnan(sc)
-                and not np.isnan(sp)
-            )
-            and fc > sc
-            and fp <= sp
-        ):
+        if any(map(np.isnan, (fc, fp, sc, sp))):
+            continue
+        crossed_cond = (fc < sc and fp >= sp) if bearish else (fc > sc and fp <= sp)
+        if crossed_cond:
             result["count"] += 1
             result["dates"].append(i)
             if not result["crossed"]:
@@ -308,12 +309,14 @@ def check_filter(
     slow_ma_len: int = 50,
     crossover_lookback: int = 20,
     settings: dict | None = None,
+    direction: str = "bull",
 ) -> dict | None:
     """
     Model 1 — Stock Filter.
 
-    Checks for a recent MA crossover on the given OHLCV data:
-      1. A recent MA crossover occurred (within crossover_lookback bars)
+    Checks for a recent MA crossover on the given OHLCV data according to
+    ``direction``: ``"bull"`` (fast above slow), ``"bear"`` (fast below slow),
+    or ``"both"`` (either crossover within ``crossover_lookback`` bars).
 
     Returns:
         dict with filter metadata if the crossover condition is met,
@@ -336,20 +339,36 @@ def check_filter(
     if np.isnan(fast_ma.iloc[-1]) or np.isnan(slow_ma.iloc[-1]):
         return None
 
-    xo = detect_crossover(fast_ma, slow_ma, crossover_lookback)
-    if not xo["crossed"]:
-        return None  # No recent crossover → filtered out
-
-    # ── High-probability gates (applied before scoring) ──────────────────
-    if not check_hp_freshness(xo, settings):
-        return None  # stale crossover
-    if not check_hp_volume(volume, xo, settings):
-        return None  # low-volume crossover
+    _empty = {"crossed": False, "bars_ago": -1, "level": None}
+    xo_bull = (
+        detect_crossover(fast_ma, slow_ma, crossover_lookback)
+        if direction in ("bull", "both")
+        else _empty
+    )
+    xo_bear = (
+        detect_crossover(fast_ma, slow_ma, crossover_lookback, bearish=True)
+        if direction in ("bear", "both")
+        else _empty
+    )
+    bull_ok = xo_bull["crossed"] and check_hp_freshness(xo_bull, settings) and check_hp_volume(volume, xo_bull, settings)
+    bear_ok = xo_bear["crossed"]
+    if not bull_ok and not bear_ok:
+        return None
+    if bull_ok and bear_ok:
+        crossover_dir = "bull" if xo_bull["bars_ago"] <= xo_bear["bars_ago"] else "bear"
+    else:
+        crossover_dir = "bull" if bull_ok else "bear"
 
     return {
-        "ma_crossed_above": True,
-        "crossover_level": xo["level"],
-        "crossover_bars_ago": xo["bars_ago"],
+        "ma_crossed_above": bool(bull_ok),
+        "ma_crossed_below": bool(bear_ok),
+        "crossover_dir": crossover_dir,
+        "crossover_level": xo_bull["level"] if bull_ok else xo_bear["level"],
+        "crossover_bars_ago": (
+            xo_bull["bars_ago"] if bull_ok else xo_bear["bars_ago"]
+        ),
+        "bear_crossover_bars_ago": xo_bear["bars_ago"] if bear_ok else -1,
+        "bear_crossover_level": xo_bear["level"] if bear_ok else None,
         "ma_bullish": bool(fast_ma.iloc[-1] > slow_ma.iloc[-1]),
         "close": float(close.iloc[-1]),
         "fast_ma": float(fast_ma.iloc[-1]),
@@ -462,21 +481,30 @@ def bullish_candle_pattern(df: pd.DataFrame) -> str | None:
     return None
 
 
-def bullish_candle(df: pd.DataFrame) -> bool:
+def bullish_candle(
+    df: pd.DataFrame,
+    *,
+    require_green: bool = False,
+    require_pattern: bool = False,
+) -> bool:
     """Latest-bar bullish confirmation for the "Bullish + Candle" filter.
 
-    True for any green candle (close > open) OR a recognized bullish
-    pattern — the pattern branch covers what plain-green misses: a
-    red-bodied hammer or a doji. Degenerate/NaN bars are False.
+    By default, True for any green candle (close > open) OR a recognized
+    bullish pattern. Set ``require_green=True`` to reject red-bodied hammers
+    or non-green dojis, and ``require_pattern=True`` to require one of the
+    recognized patterns rather than a bare green bar. Degenerate/NaN bars are False.
     """
-    if bullish_candle_pattern(df) is not None:
-        return True
     if df is None or len(df) < 1:
         return False
     try:
-        return float(df["close"].iloc[-1]) > float(df["open"].iloc[-1])
+        green = float(df["close"].iloc[-1]) > float(df["open"].iloc[-1])
     except (KeyError, IndexError, TypeError, ValueError):
         return False
+    if require_green and not green:
+        return False
+    if bullish_candle_pattern(df) is not None:
+        return True
+    return False if require_pattern else green
 
 
 # ══════════════════════════════════════════════════════════════════════════════
@@ -1253,6 +1281,13 @@ def compute_scores(
     curr["crossover_count"] = xo["count"]
     curr["crossover_dates"] = xo["dates"]
 
+    xo_bear = detect_crossover(
+        ind["fast_ma"], ind["slow_ma"], crossover_lookback, bearish=True
+    )
+    curr["ma_crossed_below"] = xo_bear["crossed"]
+    curr["bear_crossover_bars_ago"] = xo_bear["bars_ago"] if xo_bear["crossed"] else -1
+    curr["bear_crossover_count"] = xo_bear["count"]
+
     # ── Weekly HMA higher-timeframe check ──────────────────────────────────
     weekly = _compute_weekly_hma(df)
 
@@ -1329,8 +1364,38 @@ def compute_scores(
         entry_missing.append("index regime" if is_us() else "NIFTY regime")
     if total < min_score:
         entry_missing.append("score")
-    if min_adx_entry > 0 and (np.isnan(curr["adx"]) or curr["adx"] < min_adx_entry):
+    adx_missing = min_adx_entry > 0 and (
+        np.isnan(curr["adx"]) or curr["adx"] < min_adx_entry
+    )
+    if adx_missing:
         entry_missing.append("ADX")
+
+    # ── Symmetric Sell signal gates (for Bearish Only screener) ────────────
+    # Mirrors buy entry gates cleanly: bearish cross, red bar, close below
+    # cross-bar low, below both MAs, below POC, and ADX trend confirmation.
+    sell_missing: list[str] = []
+    if not curr["ma_crossed_below"]:
+        sell_missing.append("bear cross")
+    if curr["ma_bullish"]:
+        sell_missing.append("bear MAs")
+    if not (curr["close"] < float(df["open"].iloc[-1])):
+        sell_missing.append("red day")
+    _b_ago = curr["bear_crossover_bars_ago"]
+    _cross_low = (
+        float(df["low"].iloc[-_b_ago])
+        if curr["ma_crossed_below"] and 1 <= _b_ago <= len(df)
+        else None
+    )
+    if _cross_low is None or not (curr["close"] < _cross_low):
+        sell_missing.append("break cross low")
+    if not (curr["close"] < curr["fast_ma"] and curr["close"] < curr["slow_ma"]):
+        sell_missing.append("below both MAs")
+    if curr["close"] >= curr["vp_poc"]:
+        sell_missing.append("below POC")
+    if adx_missing:
+        sell_missing.append("ADX")
+
+    candle_pattern = bullish_candle_pattern(df)
 
     # ── Build result ───────────────────────────────────────────────────────
     return {
@@ -1353,6 +1418,10 @@ def compute_scores(
         "crossover_bars_ago": curr["crossover_bars_ago"],
         "crossover_count": curr["crossover_count"],
         "crossover_dates": curr["crossover_dates"],
+        "ma_crossed_below": curr["ma_crossed_below"],
+        "bear_crossover_bars_ago": curr["bear_crossover_bars_ago"],
+        "bear_crossover_count": curr["bear_crossover_count"],
+        "candle_pattern": candle_pattern,
         "above_poc": curr["above_poc"],
         "vp_poc": round(curr["vp_poc"], 2),
         # Weekly HMA(40) x EMA(50) higher-timeframe condition
@@ -1378,10 +1447,11 @@ def compute_scores(
         "combined_rating": _get_combined_rating(
             total, curr["ma_bullish"], curr["above_poc"], curr["close_above_both_ma"]
         ),
-        # Swing-trading ENTRY signal: every daily gate above must pass.
-        # The missing-gate list rides along for the grid tooltip.
+        # Swing-trading ENTRY / SELL signals
         "entry_signal": not entry_missing,
         "entry_missing": entry_missing,
+        "sell_signal": not sell_missing,
+        "sell_missing": sell_missing,
         # Weekly HMA buy trigger
         "weekly_entry_signal": bool(weekly["cross"]),
     }

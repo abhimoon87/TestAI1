@@ -32,16 +32,23 @@ def ma_chip(r: dict) -> tuple[str, str]:
     crossover age appended as a suffix so one vocabulary covers the column.
 
     Color: green = bullish with a fresh cross, lime = bullish only,
-    red = bear (even when a stale bullish cross exists — the cross lost)."""
+    red = bear (appends fresh bear cross age when active)."""
     bull = bool(r.get("ma_bullish"))
     text, role = ("^ Bull", "lime") if bull else ("v Bear", "red")
-    ago = r.get("crossover_bars_ago", -1) if r.get("ma_crossed_above") else -1
-    if ago >= 0:  # guards the impossible -1 a partial row can carry
-        cnt = r.get("crossover_count") or 0
-        age = f"X{ago}({cnt})" if cnt > 1 else f"X{ago}"
-        text = f"{text} · {age}"
-        if bull:
-            role = "green"
+    if not bull and r.get("ma_crossed_below"):
+        b_ago = r.get("bear_crossover_bars_ago", -1)
+        if b_ago >= 0:
+            cnt = r.get("bear_crossover_count") or 0
+            age = f"X{b_ago}({cnt})" if cnt > 1 else f"X{b_ago}"
+            text = f"{text} · {age}"
+    elif r.get("ma_crossed_above"):
+        ago = r.get("crossover_bars_ago", -1)
+        if ago >= 0:  # guards the impossible -1 a partial row can carry
+            cnt = r.get("crossover_count") or 0
+            age = f"X{ago}({cnt})" if cnt > 1 else f"X{ago}"
+            text = f"{text} · {age}"
+            if bull:
+                role = "green"
     return text, role
 
 

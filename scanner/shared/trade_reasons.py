@@ -43,7 +43,7 @@ def build_trade_reasons(row: dict, max_reasons: int = 8) -> list[str]:
         return []
     reasons: list[str] = []
 
-    # ── Entry signal ────────────────────────────────────────────────────
+    # ── Entry / Sell signal ─────────────────────────────────────────────
     if row.get("entry_signal"):
         bars = row.get("crossover_bars_ago")
         try:
@@ -56,6 +56,21 @@ def build_trade_reasons(row: dict, max_reasons: int = 8) -> list[str]:
             )
         else:
             reasons.append("Bullish HMA×EMA crossover active")
+        pat = row.get("candle_pattern")
+        if pat:
+            reasons.append(f"Bullish candle pattern: {str(pat).replace('_', ' ')}")
+    elif row.get("sell_signal"):
+        b_bars = row.get("bear_crossover_bars_ago")
+        try:
+            b_n = int(b_bars) if b_bars is not None else None
+        except (TypeError, ValueError):
+            b_n = None
+        if b_n is not None and b_n >= 0:
+            reasons.append(
+                f"Fresh HMA×EMA bearish crossover ({b_n} bar{'s' if b_n != 1 else ''} ago)"
+            )
+        else:
+            reasons.append("Bearish HMA×EMA crossover active")
     if row.get("weekly_entry_signal"):
         reasons.append("Weekly HMA confirming higher-timeframe uptrend")
 

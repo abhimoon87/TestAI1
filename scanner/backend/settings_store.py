@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 import os
 import tempfile
 from datetime import datetime
@@ -68,7 +69,7 @@ class ScannerSettings(TypedDict, total=False):
     timeframe: str  # D | W | M
     trend_filter: str  # All | Bullish Only | Bearish Only | Bullish + Candle
     # Dead-symbol cache
-    negative_cache_ttl_hours: int
+    negative_cache_ttl_hours: float
     # Scan hygiene: warn when a universe member's data is this old (days)
     stale_member_max_age_days: float
     # UI
@@ -178,6 +179,36 @@ STRATEGY_LABELS = {
     "weekly_v4_swing": "Weekly V4 Swing",
 }
 STRATEGY_KEYS = tuple(STRATEGY_LABELS)
+
+# Numeric bounds shared by _sanitize_settings and SettingsViewMixin._SETTINGS_SPEC.
+SETTING_BOUNDS: dict[str, tuple[str, int | float, int | float]] = {
+    "index_regime_ema_len": ("int", 2, 500),
+    "fast_ma_len": ("int", 2, 500),
+    "slow_ma_len": ("int", 2, 500),
+    "crossover_lookback": ("int", 1, 200),
+    "rsi_len": ("int", 2, 200),
+    "vol_ma_len": ("int", 2, 300),
+    "volume_participation_len": ("int", 1, 50),
+    "rs_length": ("int", 2, 200),
+    "adx_len": ("int", 2, 200),
+    "adx_threshold": ("float", 0, 100),
+    "min_adx_entry": ("float", 0, 100),
+    "slope_ma_len": ("int", 2, 500),
+    "slope_lookback": ("int", 1, 200),
+    "flat_threshold": ("float", 0, 100),
+    "atr_len": ("int", 2, 200),
+    "chop_len": ("int", 2, 200),
+    "chop_threshold": ("float", 0, 100),
+    "sideways_strong_move_pct": ("float", 0, 50),
+    "vp_lookback": ("int", 2, 1000),
+    "vp_weekly_lookback": ("int", 1, 104),
+    "hp_freshness_max_bars": ("int", 0, 50),
+    "negative_cache_ttl_hours": ("float", 0, 1440),
+    "stale_member_max_age_days": ("float", 7, 730),
+    "min_score": ("float", 0, 100),
+    "ml_filter_pe_max": ("float", 0, 1000),
+    "ml_filter_mcap_min_cr": ("float", 0, 10_000_000),
+}
 
 
 # ── API Key Management ───────────────────────────────────────────────────────
@@ -291,17 +322,29 @@ def _sanitize_settings(saved: dict) -> dict:
                     cleaned[key] = val.lower() == "true"
                 else:
                     raise ValueError(key)
-            elif isinstance(default, int) and not isinstance(default, bool):
-                ival = int(float(val))
-                cleaned[key] = ival
-            elif isinstance(default, float):
-                fval = float(val)
-                if key == "min_score" and not 0 <= fval <= 100:
+            elif key in SETTING_BOUNDS:
+                if isinstance(val, bool):
                     raise ValueError(key)
-                if (
-                    key in ("negative_cache_ttl_hours", "stale_member_max_age_days")
-                    and fval <= 0
-                ):
+                kind, lo, hi = SETTING_BOUNDS[key]
+                fval = float(val)
+                if not math.isfinite(fval):
+                    raise ValueError(key)
+                num = int(fval) if kind == "int" else fval
+                if not lo <= num <= hi:
+                    raise ValueError(key)
+                cleaned[key] = num
+            elif isinstance(default, int) and not isinstance(default, bool):
+                if isinstance(val, bool):
+                    raise ValueError(key)
+                fval = float(val)
+                if not math.isfinite(fval):
+                    raise ValueError(key)
+                cleaned[key] = int(fval)
+            elif isinstance(default, float):
+                if isinstance(val, bool):
+                    raise ValueError(key)
+                fval = float(val)
+                if not math.isfinite(fval):
                     raise ValueError(key)
                 cleaned[key] = fval
             elif isinstance(default, str):

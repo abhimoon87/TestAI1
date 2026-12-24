@@ -66,7 +66,13 @@ from .backtest_indicators import precompute_nifty, precompute_stock
 from .backtest_models import get_sector
 from .backtest_position import _close_position
 from .backtest_scoring import compute_score_at_bar
-from .scoring import to_weekly
+from .scoring import (
+    check_hp_freshness,
+    check_hp_volume,
+    detect_crossover,
+    is_hp_gate_active,
+    to_weekly,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -121,6 +127,8 @@ _GATE_ORDER = (
     "above_ma",
     "poc",
     "score",
+    "adx",
+    "hp",
 )
 _GATE_LABELS = {
     "week_ended": "weekly close",
@@ -132,6 +140,8 @@ _GATE_LABELS = {
     "above_ma": "above weekly MAs",
     "poc": "above POC",
     "score": "score",
+    "adx": "min ADX",
+    "hp": "HP filter",
 }
 
 
@@ -140,6 +150,12 @@ class V2Engine(BacktestEngine):
 
     def __init__(self, settings: dict | None = None):
         merged = {**V2_DEFAULTS, **(settings or {})}
+        if (
+            settings
+            and "score_threshold" not in settings
+            and "min_score" in settings
+        ):
+            merged["score_threshold"] = float(settings["min_score"])
         # Pine slPct is the one stop input: rbracket 1R AND the risk-sizing
         # distance (qty = equity x risk% / (close x slPct/100)).
         merged["stop_loss_pct"] = merged["sl_pct"]
@@ -377,6 +393,9 @@ class V2Engine(BacktestEngine):
         settings = self.settings
         t = stock.ticker
         g = dict.fromkeys(_GATE_ORDER, False)
+        # Inactive optional gates default True so early-return notes stay clean.
+        g["adx"] = True
+        g["hp"] = True
         g["week_ended"] = self._week_ended(t, bar_idx)
         g["regime"] = bool(regime_ok)
         if not g["week_ended"]:
@@ -407,7 +426,23 @@ class V2Engine(BacktestEngine):
             return g, None
         sr = compute_score_at_bar(stock, bar_idx, self.nifty_df, settings)
         g["score"] = sr is not None and sr["total"] >= settings["score_threshold"]
-        return g, (sr if g["score"] else None)
+        min_adx = float(settings.get("min_adx_entry", 0.0) or 0.0)
+        if min_adx > 0:
+            adx_val = (
+                float(stock.adx_val.iloc[bar_idx])
+                if bar_idx < len(stock.adx_val)
+                else float("nan")
+            )
+            g["adx"] = not np.isnan(adx_val) and adx_val >= min_adx
+        if is_hp_gate_active(settings):
+            fresh_ok = check_hp_freshness({"bars_ago": n_w}, settings)
+            vol_ok = True
+            if stock.weekly_df is not None and "volume" in stock.weekly_df.columns:
+                w_vol = stock.weekly_df["volume"].iloc[: pend.w_idx + 1]
+                vol_ok = check_hp_volume(w_vol, {"bars_ago": 0}, settings)
+            g["hp"] = fresh_ok and vol_ok
+        passed = g["score"] and g["adx"] and g["hp"]
+        return g, (sr if passed else None)
 
     def _entry_ready(self, stock, bar_idx: int, pend: Pending, regime_ok: bool):
         """The 5 spec-B gates — shared by _try_entries and run_status().
@@ -876,6 +911,57 @@ def scan_ticker_v4(
     eng._regime_close, eng._regime_ema = eng._index_regime_gate()
     rows = eng._scan_one_stock(stock, expired_weeks)
     return rows[0] if rows else None
+
+
+def scan_bear_v4(
+    ticker: str,
+    df: pd.DataFrame,
+    settings: dict,
+) -> dict | None:
+    """Weekly-V4 bearish cross + weekly sell confirmation for Bearish Only."""
+    eng = V2Engine(dict(settings))
+    stock = precompute_stock(ticker, df, eng.settings)
+    if stock is None or stock.weekly_df is None or len(stock.weekly_df) < 2:
+        return None
+    wdf = stock.weekly_df
+    confirm = int(eng.settings["confirm_weeks"])
+    xo = detect_crossover(stock.w_hma, stock.w_ema50, confirm, bearish=True)
+    if not xo["crossed"]:
+        return None
+    w_idx = len(wdf) - 1
+    if w_idx >= len(stock.w_hma) or stock.w_hma.iloc[w_idx] >= stock.w_ema50.iloc[w_idx]:
+        return None
+    bars_ago = int(xo["bars_ago"])
+    if bars_ago < 2 or bars_ago > len(wdf):
+        return None
+    wk_open = float(wdf["open"].iloc[w_idx])
+    wk_close = float(wdf["close"].iloc[w_idx])
+    cross_low = float(wdf["low"].iloc[-bars_ago])
+    poc = eng._vp_poc(stock, len(stock.df) - 1)
+    min_adx = float(settings.get("min_adx_entry", 0.0) or 0.0)
+    adx_val = float(stock.adx_val.iloc[-1]) if len(stock.adx_val) else float("nan")
+    if not (
+        wk_close < wk_open
+        and wk_close < cross_low
+        and wk_close < float(stock.w_hma.iloc[w_idx])
+        and wk_close < float(stock.w_ema50.iloc[w_idx])
+        and poc is not None
+        and wk_close < poc
+        and (min_adx <= 0 or (not np.isnan(adx_val) and adx_val >= min_adx))
+    ):
+        return None
+    return {
+        "ticker": ticker,
+        "sector": get_sector(ticker),
+        "state": "SELL",
+        "cross_date": wdf.index[-bars_ago],
+        "n": bars_ago - 1,
+        "score": None,
+        "close": wk_close,
+        "level": cross_low,
+        "missing": [],
+        "note": "weekly bear SELL",
+    }
 
 
 # ============================================================

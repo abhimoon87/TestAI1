@@ -160,6 +160,7 @@ def run_scan():
 
     # ── Load settings and override with CLI selections ──────────────────────
     settings = load_settings()
+    settings["min_score"] = threshold
     settings["data_period"] = period
     settings["timeframe"] = timeframe
     trend_filter = _parse_trend_filter(sys.argv)
@@ -210,7 +211,7 @@ def run_scan():
     results = []
     filtered_out = 0
     direction_counts = {"Bull": 0, "Bear": 0}
-    min_score_threshold = 50.0  # Swing trading threshold
+    min_score_threshold = float(threshold)
 
     # Large custom universes (>500) behave like the engine: fast technical
     # pass first, then the top-200 are provider-enriched and re-scored so

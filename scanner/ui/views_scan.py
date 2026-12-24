@@ -33,8 +33,9 @@ class ScanOrchestrationMixin:
             self._scan_engine = None  # Stop must not signal a prior scan's engine
 
         try:
-            self.settings = self._collect_settings()
-            save_settings(self.settings)
+            scan_settings = self._collect_settings()
+            self.settings = scan_settings
+            save_settings(scan_settings)
             self._apply_cache_settings()
         except Exception as exc:
             with self._scan_lock:
@@ -75,7 +76,11 @@ class ScanOrchestrationMixin:
             self.table_column.controls.append(self._make_scan_placeholder())
         self.page.update()
 
-        threading.Thread(target=self._run_scan, daemon=True).start()
+        threading.Thread(
+            target=self._run_scan,
+            args=(dict(scan_settings),),
+            daemon=True,
+        ).start()
 
     def _stop_scan(self, e=None):
         if not self.scanning:
@@ -90,7 +95,7 @@ class ScanOrchestrationMixin:
             engine.cancel()
             self._log("Stop requested — finishing the current batch, then stopping...")
 
-    def _run_scan(self):
+    def _run_scan(self, scan_settings: dict | None = None):
         # Bump the scan epoch so background passes from an older scan (e.g.
         # a news prefetch) can detect they no longer own the results.
         with self._scan_lock:
@@ -99,8 +104,20 @@ class ScanOrchestrationMixin:
         try:
             from ..backend.scanner_engine import ScannerEngine
 
-            universe_name = self.universe_dd.value or profile().default_universe
-            settings = dict(self.settings)
+            settings = (
+                dict(scan_settings)
+                if scan_settings is not None
+                else dict(self.settings)
+            )
+            universe_name = (
+                (scan_settings or {}).get("universe")
+                or (
+                    self.universe_dd.value
+                    if hasattr(self, "universe_dd")
+                    else None
+                )
+                or profile().default_universe
+            )
 
             engine = ScannerEngine()
             with self._scan_lock:

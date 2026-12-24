@@ -70,10 +70,10 @@ class TestTrendFilterRating:
         assert rating_ok_for_trend_filter("Bullish Only", "GOOD")
         assert rating_ok_for_trend_filter("Bullish Only", "MODERATE")
 
-    def test_bearish_only_hides_poor(self):
-        """Bearish Only drops POOR/WEAK but keeps the rest."""
-        assert not rating_ok_for_trend_filter("Bearish Only", "POOR")
-        assert not rating_ok_for_trend_filter("Bearish Only", "WEAK")
+    def test_bearish_only_keeps_poor(self):
+        """Bearish Only keeps POOR/WEAK rows (downtrends score low on bull metrics)."""
+        assert rating_ok_for_trend_filter("Bearish Only", "POOR")
+        assert rating_ok_for_trend_filter("Bearish Only", "WEAK")
         assert rating_ok_for_trend_filter("Bearish Only", "MODERATE")
 
     def test_bullish_candle_hides_poor(self):
@@ -95,19 +95,34 @@ class TestTrendFilterRating:
 
 
 class TestBullishCandleFilterGate:
-    """_score_ticker's "Bullish + Candle" gate: Bull direction + green bar or pattern."""
+    """Trend Filter buy/sell & candle gating in _score_ticker."""
 
     @staticmethod
-    def _score(df, trend_filter, monkeypatch):
+    def _score(
+        df,
+        trend_filter,
+        monkeypatch,
+        *,
+        entry_signal=True,
+        sell_signal=False,
+        rating="EXCELLENT",
+        filter_dict=None,
+    ):
         monkeypatch.setattr(
             scanner_engine,
             "check_filter",
-            lambda *a, **k: {"ma_bullish": True, "crossover_bars_ago": 0},
+            lambda *a, **k: filter_dict
+            or {"ma_bullish": True, "crossover_bars_ago": 1, "crossover_dir": "bull"},
         )
         monkeypatch.setattr(
             scanner_engine,
             "compute_scores",
-            lambda *a, **k: {"total": 88.0, "combined_rating": "EXCELLENT"},
+            lambda *a, **k: {
+                "total": 88.0,
+                "combined_rating": rating,
+                "entry_signal": entry_signal,
+                "sell_signal": sell_signal,
+            },
         )
         return _score_ticker(
             "TC1",
@@ -116,48 +131,63 @@ class TestBullishCandleFilterGate:
             timeframe="D",
             index_df=df,
             trend_filter=trend_filter,
-            is_large=True,
+            is_large=False,
             global_data=None,
             enrich=lambda *a: {},
             use_enrichment_cache=False,
         )
 
-    def test_passes_with_bullish_engulfing(self, monkeypatch):
-        """Bull direction + engulfing last bar → scored, not filtered."""
+    def test_passes_with_buy_signal_and_green_engulfing(self, monkeypatch):
+        """Bullish + Candle passes with Bull cross + Buy signal + green pattern."""
         df = _last2_df(98.0, 108.0, 97.0, 107.0)
         out, reason = self._score(df, "Bullish + Candle", monkeypatch)
         assert out is not None
         assert reason == "Bull"
 
-    def test_passes_with_plain_green_candle(self, monkeypatch):
-        """Bull direction + green last bar with no pattern → scored."""
-        df = _last2_df(100.0, 110.0, 99.0, 102.0)
+    def test_passes_with_buy_signal_and_green_hammer(self, monkeypatch):
+        """Green hammer + Buy signal passes Bullish + Candle."""
+        df = _last2_df(100.0, 101.5, 95.0, 101.0)
         out, reason = self._score(df, "Bullish + Candle", monkeypatch)
         assert out is not None
         assert reason == "Bull"
 
-    def test_filters_red_bar_without_pattern(self, monkeypatch):
-        """Bull direction but red last bar, no hammer → filtered."""
-        df = _last2_df(105.0, 106.0, 100.0, 101.0)
+    def test_filters_plain_green_candle_without_pattern(self, monkeypatch):
+        """Bullish + Candle requires a recognized green candle pattern, not bare green."""
+        df = _last2_df(100.0, 110.0, 99.0, 102.0)
         out, reason = self._score(df, "Bullish + Candle", monkeypatch)
         assert (out, reason) == (None, "filtered")
 
-    def test_passes_with_red_bodied_hammer(self, monkeypatch):
-        """Red last bar but hammer shape → passes via the pattern branch."""
-        df = _last2_df(101.0, 102.0, 90.0, 98.0)
-        out, reason = self._score(df, "Bullish + Candle", monkeypatch)
+    def test_filters_bullish_only_and_candle_without_buy_signal(self, monkeypatch):
+        """Both Bullish Only and Bullish + Candle require entry_signal (Buy signal)."""
+        df = _last2_df(98.0, 108.0, 97.0, 107.0)
+        for tf in ("Bullish Only", "Bullish + Candle"):
+            out, reason = self._score(df, tf, monkeypatch, entry_signal=False)
+            assert (out, reason) == (None, "filtered")
+
+    def test_bullish_only_passes_plain_green_when_buy_signal_true(self, monkeypatch):
+        """Bullish Only accepts Buy signals without needing a candle pattern."""
+        df = _last2_df(100.0, 110.0, 99.0, 102.0)
+        out, reason = self._score(df, "Bullish Only", monkeypatch, entry_signal=True)
         assert out is not None
         assert reason == "Bull"
 
-    def test_doji_passes_when_fresh(self, monkeypatch):
-        """Doji at a fresh crossover (ago=0) qualifies via the pattern branch."""
+    def test_filters_red_bar_and_red_hammer(self, monkeypatch):
+        """Red bar and red-bodied hammer are filtered by Bullish + Candle."""
+        for df in (
+            _last2_df(105.0, 106.0, 100.0, 101.0),
+            _last2_df(101.0, 102.0, 90.0, 98.0),
+        ):
+            out, reason = self._score(df, "Bullish + Candle", monkeypatch)
+            assert (out, reason) == (None, "filtered")
+
+    def test_filters_neutral_doji_without_green_close(self, monkeypatch):
+        """Neutral doji (close == open) does not satisfy green bullish candle."""
         df = _last2_df(100.0, 101.0, 99.0, 100.0)
         out, reason = self._score(df, "Bullish + Candle", monkeypatch)
-        assert out is not None
-        assert reason == "Bull"
+        assert (out, reason) == (None, "filtered")
 
     def test_filters_non_bullish_direction(self, monkeypatch):
-        """Bear direction never reaches the pattern check → filtered."""
+        """Bear direction never reaches Compute under Bullish + Candle."""
         monkeypatch.setattr(
             scanner_engine,
             "check_filter",
@@ -183,12 +213,60 @@ class TestBullishCandleFilterGate:
         )
         assert (out, reason) == (None, "filtered")
 
-    def test_all_filter_never_checks_pattern(self, monkeypatch):
-        """trend_filter="All" ignores candlestick patterns entirely."""
+    def test_all_filter_keeps_bull_and_bear_crossovers(self, monkeypatch):
+        """trend_filter='All' surfaces both bullish and bearish crossovers."""
         df = _last2_df(100.0, 110.0, 99.0, 102.0)
-        out, reason = self._score(df, "All", monkeypatch)
-        assert out is not None
-        assert reason == "Bull"
+        out_bull, r_bull = self._score(
+            df, "All", monkeypatch, entry_signal=False, sell_signal=False
+        )
+        assert out_bull is not None and r_bull == "Bull"
+
+        out_bear, r_bear = self._score(
+            df,
+            "All",
+            monkeypatch,
+            entry_signal=False,
+            sell_signal=False,
+            rating="POOR",
+            filter_dict={
+                "ma_bullish": False,
+                "ma_crossed_below": True,
+                "bear_crossover_bars_ago": 1,
+                "crossover_dir": "bear",
+            },
+        )
+        assert out_bear is not None and r_bear == "Bear"
+
+    def test_bearish_only_requires_sell_signal_and_keeps_poor(self, monkeypatch):
+        """Bearish Only requires Bear cross + sell_signal and allows POOR rating."""
+        df = _last2_df(105.0, 106.0, 99.0, 100.0)
+        bear_flt = {
+            "ma_bullish": False,
+            "ma_crossed_below": True,
+            "bear_crossover_bars_ago": 2,
+            "crossover_dir": "bear",
+        }
+        out, reason = self._score(
+            df,
+            "Bearish Only",
+            monkeypatch,
+            entry_signal=False,
+            sell_signal=True,
+            rating="POOR",
+            filter_dict=bear_flt,
+        )
+        assert out is not None and reason == "Bear"
+
+        out_no, reason_no = self._score(
+            df,
+            "Bearish Only",
+            monkeypatch,
+            entry_signal=False,
+            sell_signal=False,
+            rating="POOR",
+            filter_dict=bear_flt,
+        )
+        assert (out_no, reason_no) == (None, "filtered")
 
 
 class TestEnrichRowsInPlaceCache:
@@ -1307,3 +1385,164 @@ def test_scan_stream_clears_cancel_event_on_unhandled_error(monkeypatch):
     with pytest.raises(RuntimeError, match="unexpected"):
         engine.scan_stream("TEST", dict(DEFAULT_SETTINGS), index_symbol="NSEI")
     assert not engine._cancel_event.is_set()
+
+
+def test_prepare_scan_logs_v4_header_and_short_daily_history_warning(monkeypatch):
+    """V4 logs weekly trigger params; Daily logs a short-history warning."""
+    import pandas as pd
+
+    logs: list[str] = []
+    engine = ScannerEngine()
+    engine.set_log_callback(logs.append)
+    monkeypatch.setattr(scanner_engine, "get_universe", lambda u: ["RELIANCE"])
+    monkeypatch.setattr(
+        scanner_engine, "strip_dead_members", lambda t: (list(t), [])
+    )
+    monkeypatch.setattr(engine, "_fetch_global_enrichment", lambda s: {})
+
+    short_idx = pd.DataFrame(
+        {"close": [100.0] * 30},
+        index=pd.bdate_range("2025-01-01", periods=30),
+    )
+    monkeypatch.setattr(scanner_engine, "fetch_index_data", lambda *a, **k: short_idx)
+
+    engine._prepare_scan(
+        "NIFTY 50",
+        {
+            **DEFAULT_SETTINGS,
+            "fast_ma_len": 40,
+            "slow_ma_len": 50,
+            "crossover_lookback": 20,
+            "use_market_lens": False,
+        },
+        "6mo",
+        "D",
+        "All",
+        "NSEI",
+    )
+    assert any("shorter than required" in m for m in logs)
+
+    logs.clear()
+    engine._prepare_scan(
+        "NIFTY 50",
+        {**DEFAULT_SETTINGS, "strategy": "weekly_v4_swing", "use_market_lens": False},
+        "2y",
+        "D",
+        "All",
+        "NSEI",
+    )
+    assert any("WeeklyTrigger=HMA18/EMA44" in m for m in logs)
+
+
+def test_v4_trend_filter_gates_buy_and_bearish_sell(monkeypatch):
+    """Weekly V4 enforces TRIGGERED on Bullish Only and SELL on Bearish Only."""
+    import scanner.backend.backtest_v2 as btv2
+
+    armed = {
+        "ticker": "TCS",
+        "sector": "IT",
+        "state": "ARMED",
+        "cross_date": pd.Timestamp("2026-09-01"),
+        "n": 4,
+        "score": 60.0,
+        "close": 4000.0,
+        "level": 3950.0,
+        "missing": ["green week"],
+        "note": "missing: green week",
+    }
+    monkeypatch.setattr(btv2, "scan_ticker_v4", lambda *a, **k: armed)
+    monkeypatch.setattr(
+        scanner_engine,
+        "compute_scores",
+        lambda *a, **k: {"total": 75.0, "combined_rating": "GOOD", "ma_bullish": True},
+    )
+    out, reason = _score_ticker(
+        "TCS",
+        _tiny_df(),
+        settings={"min_score": 50.0, "strategy": "weekly_v4_swing"},
+        timeframe="D",
+        index_df=None,
+        trend_filter="Bullish Only",
+        is_large=True,
+        global_data=None,
+        enrich=lambda *a: {},
+        use_enrichment_cache=False,
+    )
+    assert (out, reason) == (None, "filtered")
+
+    bear_row = {
+        "ticker": "TCS",
+        "sector": "IT",
+        "state": "SELL",
+        "cross_date": pd.Timestamp("2026-09-01"),
+        "n": 1,
+        "score": None,
+        "close": 3500.0,
+        "level": 3600.0,
+        "missing": [],
+        "note": "weekly bear SELL",
+    }
+    monkeypatch.setattr(btv2, "scan_bear_v4", lambda *a, **k: bear_row)
+    monkeypatch.setattr(
+        scanner_engine,
+        "compute_scores",
+        lambda *a, **k: {
+            "total": 25.0,
+            "combined_rating": "POOR",
+            "ma_bullish": False,
+        },
+    )
+    out_b, r_b = _score_ticker(
+        "TCS",
+        _tiny_df(),
+        settings={"min_score": 50.0, "strategy": "weekly_v4_swing"},
+        timeframe="D",
+        index_df=None,
+        trend_filter="Bearish Only",
+        is_large=True,
+        global_data=None,
+        enrich=lambda *a: {},
+        use_enrichment_cache=False,
+    )
+    assert out_b is not None
+    assert r_b == "Bear"
+    assert out_b["sell_signal"] is True
+    assert out_b["entry_signal"] is False
+
+
+def test_phase2_enrichment_drops_bullish_rows_still_missing_buy(monkeypatch):
+    """Large-universe Phase-2 removes rows whose score still fails after enrichment."""
+    engine = ScannerEngine()
+    engine._log = lambda m: None
+    engine._progress = lambda *a: None
+    tally = scanner_engine._ScoreTally()
+    tally.directions = {"Bull": 2, "Bear": 0}
+
+    rows = [
+        {"ticker": "PASS", "total": 45.0, "trend_dir": "Bull", "entry_signal": False},
+        {"ticker": "FAIL", "total": 42.0, "trend_dir": "Bull", "entry_signal": False},
+    ]
+
+    def fake_enrich(top, batch_data, **kw):
+        top[0]["entry_signal"] = True
+        top[0]["combined_rating"] = "GOOD"
+        top[1]["entry_signal"] = False
+        top[1]["combined_rating"] = "GOOD"
+        return top
+
+    monkeypatch.setattr(scanner_engine, "_enrich_rows_in_place", fake_enrich)
+    kept_top, kept_all = engine._run_phase2_enrichment(
+        rows,
+        {},
+        settings=dict(DEFAULT_SETTINGS),
+        global_data=None,
+        timeframe="D",
+        index_df=None,
+        trend_filter="Bullish Only",
+        tally=tally,
+        stream=False,
+    )
+    assert [r["ticker"] for r in kept_top] == ["PASS"]
+    assert [r["ticker"] for r in kept_all] == ["PASS"]
+    assert tally.filtered == 1
+    assert tally.directions["Bull"] == 1

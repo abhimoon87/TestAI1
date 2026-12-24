@@ -837,3 +837,80 @@ class TestScoreInstitutional:
         assert enriched["institutional"] == 2.5  # 1 + .5 + .5 + .5
         expected = round(min(100.0, plain["total"] + 2.5), 1)
         assert enriched["total"] == expected
+
+
+def test_bearish_crossover_detection_and_sell_signal():
+    """Bearish crossover detection drives check_filter(direction='both'/'bear') & sell_signal."""
+    n = 160
+    dates = pd.bdate_range("2024-01-01", periods=n)
+    close = np.concatenate([np.full(140, 150.0), np.linspace(149.0, 90.0, 20)])
+    open_ = close + 1.5  # consistently red breakdown bars
+    high = open_ + 0.5
+    low = close - 0.5
+    df = pd.DataFrame(
+        {
+            "open": open_,
+            "high": high,
+            "low": low,
+            "close": close,
+            "volume": np.full(n, 1_000_000.0),
+        },
+        index=dates,
+    )
+
+    f_ma = scoring.get_ma("HMA", df["close"], 20)
+    s_ma = scoring.get_ma("EMA", df["close"], 40)
+    xo_bear = scoring.detect_crossover(f_ma, s_ma, 20, bearish=True)
+    assert xo_bear["crossed"] is True
+    assert xo_bear["bars_ago"] >= 2
+
+    flt_bear = check_filter(
+        df,
+        fast_ma_type="HMA",
+        fast_ma_len=20,
+        slow_ma_type="EMA",
+        slow_ma_len=40,
+        crossover_lookback=20,
+        direction="bear",
+    )
+    assert flt_bear is not None and flt_bear["crossover_dir"] == "bear"
+    assert get_direction(flt_bear) == "Bear"
+
+    flt_both = check_filter(
+        df,
+        fast_ma_type="HMA",
+        fast_ma_len=20,
+        slow_ma_type="EMA",
+        slow_ma_len=40,
+        crossover_lookback=20,
+        direction="both",
+    )
+    assert flt_both is not None and flt_both["ma_crossed_below"] is True
+
+    scored = compute_scores(
+        df,
+        timeframe="D",
+        settings={
+            "fast_ma_type": "HMA",
+            "fast_ma_len": 20,
+            "slow_ma_type": "EMA",
+            "slow_ma_len": 40,
+            "crossover_lookback": 20,
+            "min_adx_entry": 0.0,
+        },
+    )
+    assert scored is not None
+    assert scored["ma_crossed_below"] is True
+    assert scored["sell_signal"] is True
+    assert scored["sell_missing"] == []
+
+
+def test_bullish_candle_strict_green_pattern_mode():
+    """require_green + require_pattern rejects bare green bars and red hammers."""
+    green_engulfing = _last2_df(98.0, 108.0, 97.0, 107.0)
+    plain_green = _last2_df(100.0, 110.0, 99.0, 102.0)
+    red_hammer = _last2_df(101.0, 102.0, 90.0, 98.0)
+
+    assert scoring.bullish_candle(green_engulfing, require_green=True, require_pattern=True)
+    assert not scoring.bullish_candle(plain_green, require_green=True, require_pattern=True)
+    assert not scoring.bullish_candle(red_hammer, require_green=True, require_pattern=True)

@@ -210,3 +210,33 @@ class TestTrendFilterFlag:
         parse = run_scanner._parse_trend_filter
         assert parse(["s"]) == "All"
         assert parse(["s", "--trend-filter"]) == "All"
+
+
+def test_cli_selected_threshold_flows_into_settings_and_report(
+    cli_mocks, monkeypatch
+):
+    """CLI threshold prompt sets settings['min_score'] and HTML report threshold."""
+    seen_settings = []
+    report_thresholds = []
+
+    monkeypatch.setattr(run_scanner, "select_threshold", lambda: 72.0)
+
+    def fake_score(ticker, df, **kw):
+        seen_settings.append(kw["settings"]["min_score"])
+        return {
+            "total": 75.0,
+            "trend_dir": "Bull",
+            "trend_color": "bull",
+            "combined_rating": "EXCELLENT",
+            "ticker": ticker,
+        }, "Bull"
+
+    monkeypatch.setattr(run_scanner, "_score_ticker", fake_score)
+    monkeypatch.setattr(
+        run_scanner,
+        "generate_html_report",
+        lambda results, **kw: report_thresholds.append(kw["threshold"]) or "<html>",
+    )
+    run_scanner.run_scan()
+    assert seen_settings == [72.0, 72.0]
+    assert report_thresholds == [72.0]

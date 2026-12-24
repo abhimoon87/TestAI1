@@ -17,6 +17,7 @@ from typing import ClassVar
 import flet as ft
 
 from .. import __version__
+from ..backend.settings_store import SETTING_BOUNDS, STRATEGY_LABELS
 from ..shared.market import is_us, profile
 from .ui_kit import (
     RADIUS_MD,
@@ -32,12 +33,16 @@ from .ui_kit import (
 logger = logging.getLogger(__name__)
 
 
+def _num_spec(key: str, label: str) -> tuple:
+    kind, lo, hi = SETTING_BOUNDS[key]
+    return (key, label, kind, lo, hi)
+
+
 class SettingsViewMixin:
     _MA_TYPES: ClassVar[list[str]] = ["HMA", "EMA", "SMA", "KAMA", "VWMA"]
 
-    # (key, label, kind, min, max) — kind in {"int", "float", "ma_type"}.
-    # Bounds are intentionally lenient: they only reject values the engine
-    # itself cannot tolerate, so a stored setting can never brick Save.
+    # (key, label, kind, min, max) — kind in {"int", "float", "bool", "str", "ma_type", "entry_mode", "strategy"}.
+    # Numeric bounds come from SETTING_BOUNDS so UI validation and DB sanitization agree.
     _SETTINGS_SPEC: ClassVar[list] = [
         (
             "Appearance",
@@ -68,12 +73,24 @@ class SettingsViewMixin:
                     None,
                     None,
                 ),
+                _num_spec("index_regime_ema_len", "Regime EMA length"),
+                _num_spec(
+                    "hp_freshness_max_bars",
+                    "Custom max signal age (bars, 0 = off)",
+                ),
                 (
-                    "index_regime_ema_len",
-                    "Regime EMA length",
-                    "int",
-                    2,
-                    500,
+                    "hp_volume_confirmation",
+                    "Custom volume confirmation (80% MA)",
+                    "bool",
+                    None,
+                    None,
+                ),
+                (
+                    "hp_counter_signal_penalty",
+                    "Custom counter-signal penalty",
+                    "bool",
+                    None,
+                    None,
                 ),
             ],
         ),
@@ -81,77 +98,59 @@ class SettingsViewMixin:
             "Signal — HMA×EMA crossover",
             [
                 ("fast_ma_type", "Fast MA type", "ma_type", None, None),
-                ("fast_ma_len", "Fast MA length", "int", 2, 500),
+                _num_spec("fast_ma_len", "Fast MA length"),
                 ("slow_ma_type", "Slow MA type", "ma_type", None, None),
-                ("slow_ma_len", "Slow MA length", "int", 2, 500),
-                ("crossover_lookback", "Crossover lookback (bars)", "int", 1, 200),
+                _num_spec("slow_ma_len", "Slow MA length"),
+                _num_spec("crossover_lookback", "Crossover lookback (bars)"),
             ],
         ),
         (
             "Momentum & volume",
             [
-                ("rsi_len", "RSI length", "int", 2, 200),
-                ("vol_ma_len", "Volume MA length", "int", 2, 300),
-                (
+                _num_spec("rsi_len", "RSI length"),
+                _num_spec("vol_ma_len", "Volume MA length"),
+                _num_spec(
                     "volume_participation_len",
                     "Volume participation window (bars)",
-                    "int",
-                    1,
-                    50,
                 ),
-                ("rs_length", "Relative-strength length", "int", 2, 200),
+                _num_spec("rs_length", "Relative-strength length"),
             ],
         ),
         (
             "Trend strength & slope",
             [
-                ("adx_len", "ADX length", "int", 2, 200),
-                ("adx_threshold", "ADX threshold", "float", 0, 100),
-                ("min_adx_entry", "Min ADX for entry signal", "float", 0, 100),
+                _num_spec("adx_len", "ADX length"),
+                _num_spec("adx_threshold", "ADX threshold"),
+                _num_spec("min_adx_entry", "Min ADX for entry signal"),
                 ("slope_ma_type", "Slope MA type", "ma_type", None, None),
-                ("slope_ma_len", "Slope MA length", "int", 2, 500),
-                ("slope_lookback", "Slope lookback (bars)", "int", 1, 200),
-                ("flat_threshold", "Flat-slope threshold", "float", 0, 100),
+                _num_spec("slope_ma_len", "Slope MA length"),
+                _num_spec("slope_lookback", "Slope lookback (bars)"),
+                _num_spec("flat_threshold", "Flat-slope threshold"),
             ],
         ),
         (
             "Range / chop & ATR",
             [
-                ("atr_len", "ATR length", "int", 2, 200),
-                ("chop_len", "Chop length", "int", 2, 200),
-                ("chop_threshold", "Chop threshold", "float", 0, 100),
-                (
+                _num_spec("atr_len", "ATR length"),
+                _num_spec("chop_len", "Chop length"),
+                _num_spec("chop_threshold", "Chop threshold"),
+                _num_spec(
                     "sideways_strong_move_pct",
                     "Strong-move sideways guard (% 1M move)",
-                    "float",
-                    0,
-                    50,
                 ),
             ],
         ),
         (
             "Volume profile",
             [
-                ("vp_lookback", "VP lookback (bars)", "int", 2, 1000),
+                _num_spec("vp_weekly_lookback", "VP lookback (weeks)"),
             ],
         ),
         (
             "Output & cache",
             [
-                (
-                    "negative_cache_ttl_hours",
-                    "Dead-cache TTL (hours)",
-                    "float",
-                    0,
-                    1440,
-                ),
-                (
-                    "stale_member_max_age_days",
-                    "Stale-member age (days)",
-                    "float",
-                    7,
-                    730,
-                ),
+                _num_spec("negative_cache_ttl_hours", "Dead-cache TTL (hours, 0 = off)"),
+                _num_spec("stale_member_max_age_days", "Stale-member age (days)"),
             ],
         ),
         (
@@ -164,20 +163,8 @@ class SettingsViewMixin:
                     None,
                     None,
                 ),
-                (
-                    "ml_filter_pe_max",
-                    "Max P/E (0 = off)",
-                    "float",
-                    0,
-                    1000,
-                ),
-                (
-                    "ml_filter_mcap_min_cr",
-                    "Min market cap (₹ Cr, 0 = off)",
-                    "float",
-                    0,
-                    10000000,
-                ),
+                _num_spec("ml_filter_pe_max", "Max P/E (0 = off)"),
+                _num_spec("ml_filter_mcap_min_cr", "Min market cap (₹ Cr, 0 = off)"),
             ],
         ),
     ]
@@ -203,8 +190,6 @@ class SettingsViewMixin:
                 opts, cur if cur in opts else "classic", c, width=190
             )
         elif kind == "strategy":
-            from ..backend.settings_store import STRATEGY_LABELS
-
             labels = list(STRATEGY_LABELS.values())
             cur_key = str(self.settings.get(key, "daily_screener"))
             ctrl = themed_dropdown(
@@ -402,8 +387,6 @@ class SettingsViewMixin:
                 updates[key] = bool(ctrl.value)
                 continue
             if kind == "strategy":
-                from ..backend.settings_store import STRATEGY_LABELS
-
                 # Dropdown stores labels; persist the enum key.
                 rev = {v: k for k, v in STRATEGY_LABELS.items()}
                 val = rev.get(ctrl.value or "")
@@ -437,7 +420,15 @@ class SettingsViewMixin:
             self._settings_error.value = f"Invalid value: {', '.join(bad)}"
             self.page.update()
             return
-        self.settings.update(updates)
+        # Merge current sidebar choices before applying Settings-page updates so
+        # Save keeps unsaved sidebar tweaks while letting Settings win on overlaps.
+        merged = (
+            self._collect_settings()
+            if hasattr(self, "strategy_dd")
+            else dict(self.settings)
+        )
+        merged.update(updates)
+        self.settings = merged
         self._settings_error.value = ""
         # Local import: scanner.app imports this mixin at module load, so the
         # module-level helper is only resolvable once app.py has finished.

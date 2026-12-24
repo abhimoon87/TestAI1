@@ -75,7 +75,8 @@ def _row_specs(r, rank, c, threshold):
     trend_dir = r.get("trend_dir") or ""
     rating = r.get("combined_rating", "POOR")
     entry = bool(r.get("entry_signal"))
-    state = r.get("state")  # Weekly V4 rows: TRIGGERED / ARMED / EXPIRED
+    sell = bool(r.get("sell_signal"))
+    state = r.get("state")  # Weekly V4 rows: TRIGGERED / ARMED / EXPIRED / SELL
     above = bool(r.get("above_poc"))
     both_ma = bool(r.get("close_above_both_ma"))
     rsi_val = r.get("rsi_val")
@@ -84,9 +85,12 @@ def _row_specs(r, rank, c, threshold):
         entry_text, entry_color = "YES", c["green"]
     elif state == "ARMED":
         entry_text, entry_color = "ARMED", c["orange"]
+    elif state == "SELL" or (not entry and sell):
+        entry_text, entry_color = "SELL", c["red"]
+    elif entry:
+        entry_text, entry_color = "YES", c["green"]
     else:
-        entry_text = "YES" if entry else "--"
-        entry_color = c["green"] if entry else c["text_dim"]
+        entry_text, entry_color = "--", c["text_dim"]
     return [
         (str(rank), c["text_dim"]),
         (r.get("ticker", "?"), c["green"] if is_above else c["text"]),
@@ -146,8 +150,15 @@ def _entry_cell_tooltip(r) -> str | None:
         if r.get("v4_note"):
             tip.append(str(r["v4_note"]))
         return " · ".join(tip)
+    if not r.get("entry_signal") and r.get("sell_signal"):
+        return "SELL signal (bearish cross + below MAs/POC)"
     miss = r.get("entry_missing") or []
-    return "missing: " + ", ".join(miss) if miss else None
+    if miss:
+        return "missing: " + ", ".join(miss)
+    s_miss = r.get("sell_missing") or []
+    if not r.get("ma_bullish") and s_miss:
+        return "sell missing: " + ", ".join(s_miss)
+    return None
 
 
 class ResultsViewMixin:
@@ -776,6 +787,8 @@ class ResultsViewMixin:
             wash_for[4] = ft.Colors.with_opacity(0.14, c["green"])
         elif r.get("state") == "ARMED":
             wash_for[4] = ft.Colors.with_opacity(0.10, c["orange"])
+        elif bool(r.get("sell_signal")) or r.get("state") == "SELL":
+            wash_for[4] = ft.Colors.with_opacity(0.14, c["red"])
         wash_for[3] = {
             "EXCELLENT": ft.Colors.with_opacity(0.12, c["green"]),
             "GOOD": ft.Colors.with_opacity(0.09, c["lime"]),
@@ -926,6 +939,8 @@ class ResultsViewMixin:
                 entry_cell.bgcolor = ft.Colors.with_opacity(0.14, c["green"])
             elif r.get("state") == "ARMED":
                 entry_cell.bgcolor = ft.Colors.with_opacity(0.10, c["orange"])
+            elif bool(r.get("sell_signal")) or r.get("state") == "SELL":
+                entry_cell.bgcolor = ft.Colors.with_opacity(0.14, c["red"])
             else:
                 entry_cell.bgcolor = None
             entry_cell.tooltip = _entry_cell_tooltip(r)
@@ -1032,7 +1047,9 @@ class ResultsViewMixin:
                 # More recent crossover (lower bars_ago) ranks higher.
                 return 200 - (r.get("crossover_bars_ago") or 0)
             if r.get("ma_bullish"):
-                return 1
+                return 100
+            if r.get("ma_crossed_below"):
+                return 50 - (r.get("bear_crossover_bars_ago") or 0)
             return 0
 
         sort_keys = {
@@ -1040,7 +1057,7 @@ class ResultsViewMixin:
             1: lambda r: r.get("ticker", ""),
             2: lambda r: _score_of(r),
             3: lambda r: rating_order.get(r.get("combined_rating", "POOR"), 0),
-            4: lambda r: 1 if r.get("entry_signal") else 0,
+            4: lambda r: 2 if r.get("entry_signal") else (1 if r.get("sell_signal") else 0),
             5: lambda r: r.get("close", 0) or 0,
             6: lambda r: _ma_rank(r),
             7: lambda r: 1 if r.get("above_poc") else 0,
