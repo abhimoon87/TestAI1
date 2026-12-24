@@ -67,6 +67,7 @@ def get_current_status():
         "ALPHA_VANTAGE_API_KEY",
         "TWELVE_DATA_API_KEY",
         "EODHD_API_KEY",
+        "SEC_EDGAR_EMAIL",
     )
     return {k: (os.environ.get(k, "") or config.get(k, "")) for k in keys}
 
@@ -129,7 +130,7 @@ def setup_twelvedata():
     """Setup Twelve Data API key (optional OHLCV fallback for NSE/BSE)."""
     return _prompt_optional_key(
         "TWELVE DATA SETUP",
-        "Twelve Data provides NSE/BSE daily OHLCV fallback (free tier: 800 req/day).",
+        "Twelve Data provides IN/US daily OHLCV fallback (free tier: 800 req/day).",
         "https://twelvedata.com/pricing",
         "TWELVE_DATA_API_KEY",
     )
@@ -145,6 +146,21 @@ def setup_eodhd():
     )
 
 
+def setup_sec_edgar():
+    """Setup SEC EDGAR contact email (free, keyless; required by SEC)."""
+    print_section("SEC EDGAR SETUP (Recommended, US, free)")
+    logger.info("  SEC EDGAR provides US fundamentals without an API key.")
+    logger.info("  SEC requires a contact email in the User-Agent header.")
+    logger.info("")
+    email = input("  Paste your contact email (or press Enter to skip): ").strip()
+    if email:
+        set_env_variable("SEC_EDGAR_EMAIL", email)
+        logger.info("  [OK] SEC_EDGAR_EMAIL set for this session")
+        return email
+    logger.info("  [SKIP] SEC EDGAR setup skipped")
+    return None
+
+
 def test_providers():
     """Test if the providers work with current keys."""
     print_section("TESTING PROVIDERS")
@@ -153,7 +169,9 @@ def test_providers():
         from scanner.api.data_providers import DataProvider
 
         provider = DataProvider()
-        test_ticker = "RELIANCE"
+        from scanner.shared.market import is_us
+
+        test_ticker = "AAPL" if is_us() else "RELIANCE"
 
         logger.info("  Testing fundamentals for %s...", test_ticker)
         fund = provider.fetch_fundamentals(test_ticker)
@@ -179,6 +197,7 @@ def print_permanent_instructions():
         "ALPHA_VANTAGE_API_KEY",
         "TWELVE_DATA_API_KEY",
         "EODHD_API_KEY",
+        "SEC_EDGAR_EMAIL",
     )
     print_section("PERMANENT SETUP (Optional)")
     logger.info("  To make keys permanent, add them to your system:")
@@ -216,6 +235,7 @@ def main():
         ("ALPHA_VANTAGE_API_KEY", setup_alpha_vantage),
         ("TWELVE_DATA_API_KEY", setup_twelvedata),
         ("EODHD_API_KEY", setup_eodhd),
+        ("SEC_EDGAR_EMAIL", setup_sec_edgar),
     ):
         val = prompt_fn()
         if val:

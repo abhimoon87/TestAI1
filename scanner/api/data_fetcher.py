@@ -23,6 +23,7 @@ import pandas as pd
 
 from ..shared import db
 from ..shared._index_utils import _normalize_daily_index
+from ..shared.market import is_us, profile
 from ..shared.trace import trace
 
 logger = logging.getLogger(__name__)
@@ -230,19 +231,23 @@ def fetch_stock_data(
     return None
 
 
-def fetch_index_data(ticker: str = "^NSEI", period: str = "1y") -> pd.DataFrame | None:
+def fetch_index_data(
+    ticker: str | None = None, period: str = "1y"
+) -> pd.DataFrame | None:
     """
-    Fetch NIFTY 50 index data for relative strength comparison.
+    Fetch the market benchmark index data for relative strength comparison.
 
     Uses multi-source provider with automatic fallback.
 
     Args:
-        ticker: Index ticker ("^NSEI" for NIFTY 50)
+        ticker: Index ticker (default: market hero index, e.g. ^NSEI / ^GSPC)
         period: Data period
 
     Returns:
         DataFrame with OHLCV data or None
     """
+    if ticker is None:
+        ticker = profile().hero_symbol
     provider = _get_provider()
     return provider.fetch_index(ticker, period)
 
@@ -642,6 +647,16 @@ def _keyed_provider_limited() -> bool:
     return any(_provider_rate_limited(name) for name in _KEYED_PROVIDER_NAMES)
 
 
+def _keyed_provider_configured() -> bool:
+    """True when an optional free-tier OHLCV API key is configured."""
+    from .data_providers import _get_api_key
+
+    keys = ["TWELVE_DATA_API_KEY", "ALPHA_VANTAGE_API_KEY"]
+    if not is_us():
+        keys.append("EODHD_API_KEY")
+    return any(bool(_get_api_key(k)) for k in keys)
+
+
 def _fetch_fallback_batch(
     tickers: list,
     period: str = "1y",
@@ -701,9 +716,13 @@ def _fetch_fallback_batch(
             )
             if df is None or df.empty:
                 # A configured keyed provider that errored, timed out or was
-                # rate-limited is not proof the symbol is dead.
-                if any(n in _KEYED_PROVIDER_NAMES for n in failed) or (
-                    _keyed_provider_limited()
+                # rate-limited is not proof the symbol is dead; for US, with
+                # no keyed provider configured even a yfinance miss is not
+                # proof the symbol is dead.
+                if (
+                    (is_us() and not _keyed_provider_configured())
+                    or any(n in _KEYED_PROVIDER_NAMES for n in failed)
+                    or _keyed_provider_limited()
                 ):
                     return "error", t, None
                 return "dead", t, None
@@ -892,6 +911,11 @@ def fetch_batch_yfinance_stream(
             if yf_map is not None:
                 ticker_map = {yf_map[t]: t for t in to_download if t in yf_map}
                 yf_tickers = list(ticker_map)
+            elif is_us():
+                from .yahoo_symbol import to_yahoo_symbol
+
+                ticker_map = {to_yahoo_symbol(t): t for t in to_download}
+                yf_tickers = list(ticker_map)
             else:
                 yf_tickers = [f"{t}{suffix}" for t in to_download]
                 ticker_map = {f"{t}{suffix}": t for t in to_download}
@@ -1078,40 +1102,41 @@ def fetch_batch_yfinance_stream(
                 executor.shutdown(wait=True)
             logger.info("phase_section=%s elapsed=%.1fs", section, time.monotonic() - t_wave)
 
-        # ── BSE .BO pass: names the .NS pass missed get a retry via
-        # Yahoo's BSE suffix (<Security Id>.BO, then <Security Code>.BO when
-        # BSE scrip codes are cached) — BSE-only listings never resolve on .NS.
-        bo_targets: list = (
-            []
-            if (cancel_event is not None and cancel_event.is_set())
-            else [t for t in tickers if t not in seen_tickers]
-        )
-        yield from _stream_bo_wave(bo_targets, "BSE .BO pass", "bo")
+        if not is_us():
+            # ── BSE .BO pass: names the .NS pass missed get a retry via
+            # Yahoo's BSE suffix (<Security Id>.BO, then <Security Code>.BO when
+            # BSE scrip codes are cached) — BSE-only listings never resolve on .NS.
+            bo_targets: list = (
+                []
+                if (cancel_event is not None and cancel_event.is_set())
+                else [t for t in tickers if t not in seen_tickers]
+            )
+            yield from _stream_bo_wave(bo_targets, "BSE .BO pass", "bo")
 
-        # Second BSE pass: many BSE-only names on Yahoo are indexed by their
-        # 6-digit BSE Security Code (e.g. 500325.BO) rather than Security Id.
-        if not (cancel_event is not None and cancel_event.is_set()):
-            code_targets = [t for t in tickers if t not in seen_tickers]
-            if code_targets:
-                try:
-                    from .symbol_fetcher import get_bse_scrip_codes
+            # Second BSE pass: many BSE-only names on Yahoo are indexed by their
+            # 6-digit BSE Security Code (e.g. 500325.BO) rather than Security Id.
+            if not (cancel_event is not None and cancel_event.is_set()):
+                code_targets = [t for t in tickers if t not in seen_tickers]
+                if code_targets:
+                    try:
+                        from .symbol_fetcher import get_bse_scrip_codes
 
-                    scrip_codes = get_bse_scrip_codes()
-                except Exception as e:
-                    logger.debug("BSE scrip code lookup skipped: %s", e)
-                    scrip_codes = {}
-                code_yf_map = {
-                    t: f"{scrip_codes[t]}.BO"
-                    for t in code_targets
-                    if scrip_codes.get(t) and scrip_codes[t] != t
-                }
-                if code_yf_map:
-                    yield from _stream_bo_wave(
-                        list(code_yf_map),
-                        "BSE scrip-code .BO pass",
-                        "bo_code",
-                        yf_map=code_yf_map,
-                    )
+                        scrip_codes = get_bse_scrip_codes()
+                    except Exception as e:
+                        logger.debug("BSE scrip code lookup skipped: %s", e)
+                        scrip_codes = {}
+                    code_yf_map = {
+                        t: f"{scrip_codes[t]}.BO"
+                        for t in code_targets
+                        if scrip_codes.get(t) and scrip_codes[t] != t
+                    }
+                    if code_yf_map:
+                        yield from _stream_bo_wave(
+                            list(code_yf_map),
+                            "BSE scrip-code .BO pass",
+                            "bo_code",
+                            yf_map=code_yf_map,
+                        )
 
         # ── Fallback: recover tickers the yfinance pass missed ───────────
         t_fb = time.monotonic()
@@ -1134,7 +1159,7 @@ def fetch_batch_yfinance_stream(
             # failed provider chains per scan. When the missed set is large
             # enough to matter, filter against nselib's (4h-cached) mainboard
             # list; when the list can't be resolved, attempt everything.
-            if len(missing) >= FALLBACK_FILTER_MIN_MISSING:
+            if not is_us() and len(missing) >= FALLBACK_FILTER_MIN_MISSING:
                 nse_members = _nse_membership_set()
                 if nse_members is not None:
                     skipped = [t for t in candidates if t not in nse_members]
@@ -1163,7 +1188,15 @@ def fetch_batch_yfinance_stream(
                     period=period,
                     timeframe=timeframe,
                     cancel_event=cancel_event,
-                    on_progress=on_fallback_progress,
+                    on_progress=(
+                        (
+                            on_fallback_progress
+                            if on_fallback_progress is not None
+                            else on_keyed_fallback_progress
+                        )
+                        if is_us()
+                        else on_fallback_progress
+                    ),
                 )
                 if recovered:
                     logger.info(

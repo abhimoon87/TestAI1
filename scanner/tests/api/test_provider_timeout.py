@@ -43,13 +43,47 @@ def test_overlapping_calls_do_not_clobber_default():
         )
         th.start()
         assert entered.wait(2)
-        # Overlapping call tightens the default and restores only when the
-        # last active call finishes.
+        # Overlapping call runs at the tighter 1s timeout; after it exits the
+        # still-active 5s call reasserts its own timeout.
         assert call_with_timeout(lambda: socket.getdefaulttimeout(), 1.0) == 1.0
-        assert socket.getdefaulttimeout() == 1.0
+        assert socket.getdefaulttimeout() == 5.0
         release.set()
         th.join(5)
         assert out.get("first") == "slow-done"
+        assert socket.getdefaulttimeout() is None
+    finally:
+        release.set()
+        socket.setdefaulttimeout(old)
+
+
+def test_short_inner_timeout_restores_outer_timeout_on_exit():
+    """A short overlapping call exiting must restore the longer active timeout."""
+    old = socket.getdefaulttimeout()
+    entered = threading.Event()
+    release = threading.Event()
+    out = {}
+
+    def outer():
+        entered.set()
+        release.wait(5)
+        return "outer-done"
+
+    try:
+        socket.setdefaulttimeout(None)
+        th = threading.Thread(
+            target=lambda: out.setdefault("outer", call_with_timeout(outer, 30.0))
+        )
+        th.start()
+        assert entered.wait(2)
+        assert socket.getdefaulttimeout() == 30.0
+
+        assert call_with_timeout(lambda: socket.getdefaulttimeout(), 1.0) == 1.0
+        # Short call exited while outer 30s call is still active -> restored to 30.0
+        assert socket.getdefaulttimeout() == 30.0
+
+        release.set()
+        th.join(5)
+        assert out.get("outer") == "outer-done"
         assert socket.getdefaulttimeout() is None
     finally:
         release.set()

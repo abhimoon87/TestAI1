@@ -19,6 +19,7 @@ from flet.controls.alignment import Alignment
 
 from ..shared.constants import score_of as _score_of
 from ..shared.detail_specs import fmt_cr, fmt_pct, signal_specs
+from ..shared.market import is_us
 from .ui_kit import (
     FS_2XL,
     FS_BASE,
@@ -361,19 +362,29 @@ class DetailViewMixin:
                         tooltip="Web research (Exa)",
                         on_click=lambda _, t=ticker: self._research_ticker(t),
                     ),
-                    ft.IconButton(
-                        icon=ft.Icons.GROUP_ROUNDED,
-                        icon_size=16,
-                        icon_color=c["cyan"],
-                        tooltip="Sector peers (Market Lens)",
-                        on_click=lambda _, t=ticker: self._show_extra(t, "peers"),
-                    ),
-                    ft.IconButton(
-                        icon=ft.Icons.SHOW_CHART_ROUNDED,
-                        icon_size=16,
-                        icon_color=c["cyan"],
-                        tooltip="Quarterly financials (Market Lens)",
-                        on_click=lambda _, t=ticker: self._show_extra(t, "quarterly"),
+                    *(
+                        []
+                        if is_us()
+                        else [
+                            ft.IconButton(
+                                icon=ft.Icons.GROUP_ROUNDED,
+                                icon_size=16,
+                                icon_color=c["cyan"],
+                                tooltip="Sector peers (Market Lens)",
+                                on_click=lambda _, t=ticker: self._show_extra(
+                                    t, "peers"
+                                ),
+                            ),
+                            ft.IconButton(
+                                icon=ft.Icons.SHOW_CHART_ROUNDED,
+                                icon_size=16,
+                                icon_color=c["cyan"],
+                                tooltip="Quarterly financials (Market Lens)",
+                                on_click=lambda _, t=ticker: self._show_extra(
+                                    t, "quarterly"
+                                ),
+                            ),
+                        ]
                     ),
                 ],
                 spacing=8,
@@ -531,9 +542,9 @@ class DetailViewMixin:
                 [
                     header,
                     ft.Row([left_col, right_col], spacing=12, expand=True),
-                    # Own full-width section: independent of "Why this trade?"
-                    # in the right column above.
-                    self._institutional_card(ticker, c),
+                    # India-only full-width section: independent of "Why this
+                    # trade?" in the right column above.
+                    *([] if is_us() else [self._institutional_card(ticker, c)]),
                 ],
                 spacing=0,
             ),

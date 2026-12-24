@@ -22,7 +22,8 @@ import pandas as pd
 
 from ..api.data_fetcher import fetch_batch_yfinance, fetch_index_data
 from ..shared.indicators import atr as atr_fn
-from ..shared.universes import FNO_STOCKS, NIFTY_50, NIFTY_BROAD
+from ..shared.market import profile
+from ..shared.universes import get_universe
 from .backtest_indicators import (
     precompute_nifty,
     precompute_stock,
@@ -98,7 +99,7 @@ class BacktestEngine:
             f"  Regime gate: index_regime_filter="
             f"{self.settings.get('index_regime_filter', False)} "
             f"(EMA{self.settings.get('index_regime_ema_len', 50)}, "
-            f"index={self.settings.get('index_symbol', 'NSEI')})"
+            f"index={self.settings.get('index_symbol', profile().default_index_symbol)})"
         )
         logger.info(
             f"  Settings: HMA({self.settings['fast_ma_len']}) x "
@@ -134,9 +135,10 @@ class BacktestEngine:
         logger.info("  Downloading stock data...")
         all_data = fetch_batch_yfinance(tickers, period=period, timeframe="D")
 
-        # Fetch NIFTY index
-        logger.info("  Downloading NIFTY 50 index...")
-        nifty_raw = fetch_index_data("^NSEI", period=period)
+        # Fetch benchmark index
+        hero = profile().hero_symbol
+        logger.info("  Downloading %s index...", profile().hero_label)
+        nifty_raw = fetch_index_data(hero, period=period)
         self.nifty_df = precompute_nifty(nifty_raw)
 
         # Weekly mode: the whole simulation runs on chart-TF weekly bars
@@ -1230,9 +1232,9 @@ def main():
     parser.add_argument(
         "--universe",
         type=str,
-        default="nifty50",
-        choices=["nifty50", "fno", "all"],
-        help="Stock universe: nifty50, fno, or all (default: nifty50)",
+        default=None,
+        choices=["nifty50", "nifty500", "midcap100", "fno", "sp500", "nasdaq100", "dow30", "all"],
+        help="Stock universe (default: market benchmark universe)",
     )
     parser.add_argument(
         "--entry-mode",
@@ -1343,12 +1345,17 @@ def main():
     # Select tickers
     if args.tickers:
         tickers = args.tickers
-    elif args.universe == "fno":
-        tickers = FNO_STOCKS
-    elif args.universe == "all":
-        tickers = NIFTY_BROAD
     else:
-        tickers = NIFTY_50
+        from ..shared.universes import ALL_STATIC
+
+        prof = profile()
+        universe_key = args.universe or prof.default_backtest_universe
+        if universe_key not in prof.backtest_universes:
+            parser.error(f"universe '{universe_key}' is not valid for the {prof.code} market")
+        if universe_key == "all" and prof.code == "US":
+            tickers = ALL_STATIC
+        else:
+            tickers = get_universe(prof.backtest_universes[universe_key])
 
     # Period
     period = f"{int(args.years)}y"

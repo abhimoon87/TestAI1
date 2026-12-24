@@ -12,10 +12,15 @@ from typing import TYPE_CHECKING
 
 import pandas as pd
 
+from ..shared.market import compact_number, is_us
 from .backtest_models import TradeResult
 
 if TYPE_CHECKING:
     from .backtest import BacktestEngine
+
+
+def _cur() -> str:
+    return "$" if is_us() else "Rs."
 
 
 def _generate_trade_chart(
@@ -123,22 +128,15 @@ def _generate_trade_chart(
         f'<circle cx="{sx(n - 1)}" cy="{sy(closes[-1])}" r="3" fill="{line_color}" stroke="#0d131a" stroke-width="1"/>'
     )
     parts.append(
-        f'<text x="{sx(n - 1) + 5}" y="{sy(closes[-1]) + 3}" fill="#c9d6e2" font-size="7">Rs.{t.exit_price:,.0f}</text>'
+        f'<text x="{sx(n - 1) + 5}" y="{sy(closes[-1]) + 3}" fill="#c9d6e2" font-size="7">{_cur()}{t.exit_price:,.0f}</text>'
     )
     parts.append("</svg>")
     return "".join(parts)
 
 
 def _inr(v: float) -> str:
-    """Compact rupee label: 1.3Cr / 67.5L / 123k."""
-    a = abs(v)
-    if a >= 1e7:
-        return f"{v / 1e7:.2f}Cr"
-    if a >= 1e5:
-        return f"{v / 1e5:.1f}L"
-    if a >= 1e3:
-        return f"{v / 1e3:.0f}k"
-    return f"{v:.0f}"
+    """Compact currency label (INR Cr/L/k or USD B/M/k)."""
+    return compact_number(v)
 
 
 # Config keys shown in the Run Configuration section (order matters).
@@ -419,6 +417,12 @@ _JS = r"""
   if(!reduce){
     function fmtRs(a){
       a = Math.abs(a);
+      if(window.__US_COMPACT__){
+        if(a>=1e9) return (a/1e9).toFixed(2)+'B';
+        if(a>=1e6) return (a/1e6).toFixed(2)+'M';
+        if(a>=1e3) return (a/1e3).toFixed(1)+'k';
+        return String(Math.round(a));
+      }
       if(a>=1e7) return (a/1e7).toFixed(2)+'Cr';
       if(a>=1e5) return (a/1e5).toFixed(1)+'L';
       if(a>=1e3) return Math.round(a/1e3)+'k';
@@ -430,8 +434,8 @@ _JS = r"""
       if(!isFinite(target)) return;
       function fmt(x){
         if(kind==='pct') return (target>=0?'+':'')+x.toFixed(1)+'%';
-        if(kind==='rsC') return 'Rs.'+fmtRs(x);
-        if(kind==='rsP') return (x>=0?'+':'-')+'Rs.'+fmtRs(x);
+        if(kind==='rsC') return (window.__CUR__||'Rs.')+fmtRs(x);
+        if(kind==='rsP') return (x>=0?'+':'-')+(window.__CUR__||'Rs.')+fmtRs(x);
         if(kind==='int') return String(Math.round(x));
         return x.toFixed(2);
       }
@@ -461,7 +465,7 @@ _JS = r"""
       var i = Math.round(frac*(EQ.length-1));
       var d = EQ[i];
       if(line){ line.setAttribute('x1',px); line.setAttribute('x2',px); line.style.opacity=.55; }
-      tip.innerHTML = '<b>'+d[0]+'</b><br>Equity Rs.'+Number(d[1]).toLocaleString('en-US')
+      tip.innerHTML = '<b>'+d[0]+'</b><br>Equity '+(window.__CUR__||'Rs.')+Number(d[1]).toLocaleString('en-US')
         +'<br>Drawdown '+d[2].toFixed(1)+'%';
       tip.style.display='block';
       tip.style.left = (px/10)+'%';
@@ -608,9 +612,9 @@ def generate_backtest_report(
             f'<polyline points="{hpts}" fill="none" stroke="#34d399" stroke-width="2"/>'
             f'<circle cx="{hw}" cy="{hy_end:.1f}" r="3.5" fill="#34d399"/>'
             f"</svg>"
-            f'<div class="hcap"><span class="from">Rs.{_inr(m["initial_capital"])}</span>'
+            f'<div class="hcap"><span class="from">{_cur()}{_inr(m["initial_capital"])}</span>'
             f'<span class="muted">→</span>'
-            f'<span class="to">Rs.{_inr(m["final_value"])}</span></div>'
+            f'<span class="to">{_cur()}{_inr(m["final_value"])}</span></div>'
         )
     hero_svg += "</div>"
 
@@ -675,9 +679,9 @@ def generate_backtest_report(
         )
         + kpi(
             "Final Equity",
-            f"Rs.{_inr(v_eq)}",
-            f"from Rs.{_inr(m['initial_capital'])} · exact "
-            f'<b class="num">Rs.{v_eq:,.0f}</b>',
+            f"{_cur()}{_inr(v_eq)}",
+            f"from {_cur()}{_inr(m['initial_capital'])} · exact "
+            f'<b class="num">{_cur()}{v_eq:,.0f}</b>',
             count=v_eq,
             kind="rsC",
             kc="#34d399",
@@ -685,7 +689,7 @@ def generate_backtest_report(
         + kpi(
             "Max Drawdown",
             f"-{m['max_drawdown_pct']:.1f}%",
-            f"Rs.{_inr(m['max_drawdown'])} peak-to-trough",
+            f"{_cur()}{_inr(m['max_drawdown'])} peak-to-trough",
             count=-m["max_drawdown_pct"],
             kind="pct",
             kc="#fb7185",
@@ -782,8 +786,8 @@ def generate_backtest_report(
         )
         + kpi(
             "Net P&L",
-            f"{'+' if v_pnl >= 0 else '-'}Rs.{_inr(abs(v_pnl))}",
-            f"Rs.{v_pnl:+,.0f} net of commission",
+            f"{'+' if v_pnl >= 0 else '-'}{_cur()}{_inr(abs(v_pnl))}",
+            f"{_cur()}{v_pnl:+,.0f} net of commission",
             count=v_pnl,
             kind="rsP",
             kc="#34d399",
@@ -817,7 +821,7 @@ def generate_backtest_report(
             f'<tr><td class="tnum" data-num="{y}"><b>{y}</b></td>'
             f'<td class="tnum" data-num="{ret}"><span style="color:{c};font-weight:700">{ret:+.1f}%</span></td>'
             f'<td><span class="bar"><i style="width:{w:.1f}%;background:{c}"></i></span></td>'
-            f'<td class="tnum" data-num="{val}">Rs.{_inr(val)}</td>'
+            f'<td class="tnum" data-num="{val}">{_cur()}{_inr(val)}</td>'
             f'<td class="tnum" data-num="{n_tr}">{n_tr}</td>'
             f'<td class="tnum">{wr}</td></tr>'
         )
@@ -1051,7 +1055,7 @@ def generate_backtest_report(
             f'<td class="muted">{esc(str(sector_of.get(ticker, "-")))}</td>'
             f'<td class="tnum" data-num="{s["trades"]}">{s["trades"]}</td>'
             f'<td class="tnum" data-num="{s["win_rate"]}">{s["win_rate"]:.0f}%</td>'
-            f'<td class="tnum {c}" data-num="{s["total_pnl"]}">Rs.{s["total_pnl"]:+,.0f}</td>'
+            f'<td class="tnum {c}" data-num="{s["total_pnl"]}">{_cur()}{s["total_pnl"]:+,.0f}</td>'
             f'<td class="tnum {c}" data-num="{s["avg_pnl_pct"]}">{s["avg_pnl_pct"]:+.1f}%</td></tr>'
         )
 
@@ -1074,10 +1078,10 @@ def generate_backtest_report(
             f"<td><b>{esc(t.ticker)}</b><br>"
             f'<span class="muted" style="font-size:.8em">{esc(t.sector)}</span></td>'
             f'<td class="tnum" data-num="{t.entry_date.toordinal()}">{t.entry_date.strftime("%Y-%m-%d")}'
-            f'<br><span class="muted" style="font-size:.8em">Rs.{t.entry_price:,.0f}</span></td>'
+            f'<br><span class="muted" style="font-size:.8em">{_cur()}{t.entry_price:,.0f}</span></td>'
             f'<td data-num="{t.entry_score}"><span class="score" style="background:{sbg}">{t.entry_score:.0f}</span></td>'
             f'<td class="tnum" data-num="{t.exit_date.toordinal()}">{t.exit_date.strftime("%Y-%m-%d")}'
-            f'<br><span class="muted" style="font-size:.8em">Rs.{t.exit_price:,.0f}</span></td>'
+            f'<br><span class="muted" style="font-size:.8em">{_cur()}{t.exit_price:,.0f}</span></td>'
             f'<td class="tnum" data-num="{t.days_held}">{t.days_held}d</td>'
             f'<td class="tnum {c}" data-num="{t.pnl_pct}"><b>{t.pnl_pct:+.1f}%</b></td>'
             f'<td class="tnum {c}" data-num="{t.pnl}">{t.pnl:+,.0f}</td>'
@@ -1119,7 +1123,7 @@ def generate_backtest_report(
             gy = sy(gv)
             grid += (
                 f'<line x1="{mL}" y1="{gy:.1f}" x2="{W - mR}" y2="{gy:.1f}" stroke="#182430" stroke-width="0.7"/>'
-                f'<text x="{mL - 8}" y="{gy + 4:.1f}" fill="#5c7186" font-size="12" text-anchor="end">Rs.{_inr(gv)}</text>'
+                f'<text x="{mL - 8}" y="{gy + 4:.1f}" fill="#5c7186" font-size="12" text-anchor="end">{_cur()}{_inr(gv)}</text>'
             )
         span_days = (eq_days[-1] - eq_days[0]).days if len(eq_days) > 1 else 0
         fmt = "%b %Y" if span_days < 730 else "%Y"
@@ -1304,7 +1308,7 @@ def generate_backtest_report(
     </div>
     <div class="tscroll tall"><table class="sortable">
       <thead><tr><th>Stock</th><th>Entry</th><th>Score</th><th>Exit</th><th>Held</th>
-        <th>P&amp;L%</th><th>P&amp;L Rs.</th><th>Reason</th><th>Path</th></tr></thead>
+        <th>P&amp;L%</th><th>P&amp;L {_cur()}</th><th>Reason</th><th>Path</th></tr></thead>
       <tbody id="tradeBody">{trade_rows}</tbody></table></div>
     <div class="fempty" id="fEmpty" style="display:none">No trades match the current filters.</div>
   </div>
@@ -1322,7 +1326,7 @@ def generate_backtest_report(
 
 </div>
 <button id="toTop" title="Back to top" aria-label="Back to top">↑</button>
-<script>window.EQ = {eq_json};</script>
+<script>window.EQ = {eq_json}; window.__CUR__ = {json.dumps(_cur())}; window.__US_COMPACT__ = {json.dumps(is_us())};</script>
 <script>{_JS}</script>
 </body>
 </html>"""
@@ -1427,7 +1431,7 @@ def generate_scan_html(
 
     trig_html = ""
     for r in trig:
-        lvl = f"→ <b>Rs.{r['level']:,.1f}</b>" if r["level"] is not None else ""
+        lvl = f"→ <b>{_cur()}{r['level']:,.1f}</b>" if r["level"] is not None else ""
         trig_html += (
             f'<div class="trigcard"><div class="tk">{esc(r["ticker"])}'
             f"<small>{esc(str(r['sector']))}</small></div>"
@@ -1435,7 +1439,7 @@ def generate_scan_html(
             f"<span>n={r['n']}/{confirm}w</span></div>"
             f'<div class="row"><span>cross</span>'
             f"<b>{r['cross_date'].strftime('%Y-%m-%d')}</b></div>"
-            f'<div class="row"><span>close Rs.{r["close"]:,.1f}</span>'
+            f'<div class="row"><span>close {_cur()}{r["close"]:,.1f}</span>'
             f"<span>{lvl}</span></div>"
             f'<div class="gchip">{esc(r["note"])} &middot; {fill_note}</div></div>'
         )
@@ -1453,7 +1457,7 @@ def generate_scan_html(
             f'<td class="tnum"><b>{r["n"]}</b>/{confirm}w'
             f'<span class="nbar"><i style="width:{w:.0f}%"></i></span></td>'
             f'<td class="tnum">{r["cross_date"].strftime("%Y-%m-%d")}</td>'
-            f'<td class="tnum">Rs.{r["close"]:,.1f}</td>'
+            f'<td class="tnum">{_cur()}{r["close"]:,.1f}</td>'
             f'<td class="muted">{esc(r["note"])}</td></tr>'
         )
     if not armed_html:

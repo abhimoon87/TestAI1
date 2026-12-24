@@ -59,7 +59,7 @@ from .scanner_engine import _find_stale_members
 _STATIC_UNIVERSES = {
     k: v
     for k, v in UNIVERSES.items()
-    if "Live" not in k and not k.startswith("FULL MARKET")
+    if "live" not in k.lower() and not k.startswith("FULL MARKET")
 }
 
 # Probe concurrency cap for the missing-name live re-check (mirrors
@@ -77,6 +77,19 @@ def _membership_index(tickers: list) -> dict:
     for t in tickers:
         index.setdefault(t, [])
     return {t: sorted(names) for t, names in index.items()}
+
+
+def _us_mainboard() -> list:
+    """Current US listed symbols, or [] when unavailable."""
+    try:
+        from ..api.symbol_fetcher import fetch_us_all
+
+        symbols = fetch_us_all()
+        if symbols and len(symbols) > 500:
+            return [str(x).strip().upper() for x in symbols if str(x).strip()]
+    except Exception:
+        logger.info("Stale-member US symbol probe failed", exc_info=True)
+    return []
 
 
 def _nse_mainboard() -> list:
@@ -165,7 +178,9 @@ def _suggest_renames(missing: list, period: str = "3y") -> dict:
     verified with one batched download (yfinance + NSE fallback), so a
     suggestion is never a guess.
     """
-    mainboard = _nse_mainboard()
+    from ..shared.market import is_us
+
+    mainboard = _us_mainboard() if is_us() else _nse_mainboard()
     if not mainboard:
         return {}
     ranked = _rank_rename_candidates(missing, mainboard)
@@ -634,10 +649,12 @@ def main():
     ap = argparse.ArgumentParser(
         description="Audit universe members for stale (unannotated) data"
     )
+    from ..shared.market import profile
+
     ap.add_argument(
         "--universe",
-        default="ALL (Combined)",
-        help="Static universe key (default: ALL (Combined))",
+        default=None,
+        help="Static universe key (default: market default)",
     )
     ap.add_argument(
         "--tickers",
@@ -689,6 +706,8 @@ def main():
         help="Print the raw result dict instead of the table",
     )
     args = ap.parse_args()
+    if args.universe is None:
+        args.universe = profile().default_universe
 
     probe_missing = not args.no_probe
     suggest_renames = not args.no_renames

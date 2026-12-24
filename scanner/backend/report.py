@@ -9,6 +9,7 @@ import re
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timedelta
 
+from ..api.yahoo_symbol import to_yahoo_symbol
 from ..shared.cache import TTLCache
 from ..shared.constants import has_fii_dii, score_of
 from ..shared.detail_specs import (
@@ -19,6 +20,7 @@ from ..shared.detail_specs import (
     signal_specs,
     spark_move,
 )
+from ..shared.market import is_us
 
 logger = logging.getLogger(__name__)
 
@@ -206,7 +208,7 @@ def fetch_stock_news(ticker: str, max_items: int = 10, months_back: int = 2) -> 
     Fetch recent news for a stock from Yahoo Finance.
 
     Args:
-        ticker: Stock ticker symbol (e.g. 'RELIANCE.NS')
+        ticker: Stock ticker symbol (e.g. 'RELIANCE.NS' or 'AAPL')
         max_items: Maximum news items to return
         months_back: Only include news from the last N months
 
@@ -221,12 +223,15 @@ def fetch_stock_news(ticker: str, max_items: int = 10, months_back: int = 2) -> 
     try:
         import yfinance as yf
 
-        # Auto-append .NS suffix for Indian stocks if not present
-        yf_ticker = (
-            ticker
-            if any(ticker.endswith(s) for s in (".NS", ".BO", ".NSE", ".BSE"))
-            else f"{ticker}.NS"
-        )
+        if is_us():
+            yf_ticker = to_yahoo_symbol(ticker)
+        else:
+            # Auto-append .NS suffix for Indian stocks if not present
+            yf_ticker = (
+                ticker
+                if any(ticker.endswith(s) for s in (".NS", ".BO", ".NSE", ".BSE"))
+                else f"{ticker}.NS"
+            )
         t = yf.Ticker(yf_ticker)
         news_items = t.news or []
         cutoff = datetime.now() - timedelta(days=months_back * 30)
@@ -327,7 +332,9 @@ def fetch_news_for_ticker(
     ``provider`` key the results panel reads (a copy of ``fetch_stock_news``
     's ``publisher``). Never raises — returns ``[]`` on failure.
     """
-    if any(ticker.upper().endswith(s) for s in (".NS", ".BO", ".NSE", ".BSE")):
+    if is_us():
+        candidates = [to_yahoo_symbol(ticker)]
+    elif any(ticker.upper().endswith(s) for s in (".NS", ".BO", ".NSE", ".BSE")):
         candidates = [ticker]
     else:
         candidates = [f"{ticker}.NS", f"{ticker}.BO"]
@@ -1032,8 +1039,9 @@ function syncResultsHead(shown) {
     if (search) parts.push("'" + search + "'");
     if (ratingOn) parts.push("rating " + ratingOn.charAt(0) + ratingOn.slice(1).toLowerCase());
     if (minScore > 0) parts.push("score ≥ " + minScore);
-    if (document.getElementById("f-fii").checked) parts.push("FII/DII data");
-    if (document.getElementById("f-price").checked) parts.push("close < ₹100");
+    const fiiBox = document.getElementById("f-fii");
+    if (fiiBox && fiiBox.checked) parts.push("FII/DII data");
+    if (document.getElementById("f-price").checked) parts.push("close < " + (document.body.dataset.priceLimit || "₹100"));
     if (document.getElementById("f-fund").checked) parts.push("fund 0");
     const base = el.dataset.scanned + " scanned  |  " + el.dataset.above
                + " above " + el.dataset.threshold + "+";
@@ -1058,7 +1066,8 @@ function filterTable() {
     const newsFilter = document.getElementById("newsFilter").value;
     const chipR = document.getElementById("chip-rating");
     const activeRating = chipR && !chipR.hidden ? chipR.dataset.rating : "";
-    const fiiOn = document.getElementById("f-fii").checked;
+    const fiiBox = document.getElementById("f-fii");
+    const fiiOn = !!(fiiBox && fiiBox.checked);
     const priceOn = document.getElementById("f-price").checked;
     const fundOn = document.getElementById("f-fund").checked;
     const rows = document.getElementById("stockTable").tBodies[0].rows;
@@ -1520,7 +1529,7 @@ def _results_head_html(results: list, threshold: float, filters: dict | None) ->
             return False
         if score_of(r) < score:
             return False
-        if f.get("fii_dii") and not has_fii_dii(r):
+        if not is_us() and f.get("fii_dii") and not has_fii_dii(r):
             return False
         if f.get("price100") and float(r.get("close") or 0) < 100:
             return False
@@ -1537,10 +1546,10 @@ def _results_head_html(results: list, threshold: float, filters: dict | None) ->
         parts.append(f"rating {rating.title()}")
     if score > 0:
         parts.append(f"score ≥ {score:.0f}")
-    if f.get("fii_dii"):
+    if not is_us() and f.get("fii_dii"):
         parts.append("FII/DII data")
     if f.get("price100"):
-        parts.append("close < ₹100")
+        parts.append("close < $100" if is_us() else "close < ₹100")
     if f.get("fund0"):
         parts.append("fund 0")
     suffix = f"  |  filter: {', '.join(parts)}" if parts else ""
@@ -1557,11 +1566,14 @@ def _results_head_html(results: list, threshold: float, filters: dict | None) ->
             f'onchange="filterTable()">{label}</label>'
         )
 
-    cbs = (
-        _cb("f-fii", "Show stocks with FII/DII data", bool(f.get("fii_dii")))
-        + _cb("f-price", "Hide stocks below ₹100", bool(f.get("price100")))
-        + _cb("f-fund", "Hide zero fundamental score", bool(f.get("fund0")))
-    )
+    cbs = ""
+    if not is_us():
+        cbs += _cb("f-fii", "Show stocks with FII/DII data", bool(f.get("fii_dii")))
+    cbs += _cb(
+        "f-price",
+        "Hide stocks below $100" if is_us() else "Hide stocks below ₹100",
+        bool(f.get("price100")),
+    ) + _cb("f-fund", "Hide zero fundamental score", bool(f.get("fund0")))
 
     search_chip = f"'{_html.escape(search)}'  ✕" if search else ""
     rating_chip = f"rating {rating.title()}  ✕" if rating != "ALL" else ""
@@ -1781,7 +1793,7 @@ def _detail_sections_html(r: dict, reasons_html: str, flow: list | None) -> str:
     reasons_card = (
         f'<div class="detail-card">{reasons_html}</div>' if reasons_html else ""
     )
-    inst = _institutional_html(r, flow)
+    inst = "" if is_us() else _institutional_html(r, flow)
     inst_block = (
         '<div class="detail-card"><div class="detail-title">Institutional '
         f"Positioning</div>{inst}</div>"
@@ -1878,6 +1890,14 @@ def _news_panel_html(
     return ""
 
 
+def _format_close(value) -> str:
+    try:
+        num = float(value or 0)
+    except (TypeError, ValueError):
+        num = 0.0
+    return f"${num:,.2f}" if is_us() else f"₹{num:.0f}"
+
+
 def _result_row_html(
     r: dict, threshold: float, news_map: dict, fetch_news: bool, flow, rank: int
 ) -> str:
@@ -1943,7 +1963,7 @@ def _result_row_html(
             data-rating="{_html.escape(rating.upper())}"
             data-price="{float(r.get("close") or 0):g}"
             data-fund="{float(r.get("fundamentals") or 0):g}"
-            data-fii="{"1" if has_fii_dii(r) else "0"}"
+            data-fii="{"1" if (not is_us() and has_fii_dii(r)) else "0"}"
             data-cbars="{r.get("crossover_bars_ago") or 0}"
             data-spark="{spark_move(r):g}">
             <td class="rank">{rank}</td>
@@ -1951,7 +1971,7 @@ def _result_row_html(
             <td class="score s-{_score_class(score)}">{score:.0f}</td>
             <td class="rating r-{rating.lower()}">{_html.escape(rating)}</td>
             <td class="{entry_cls}">{"YES" if entry else "--"}</td>
-            <td class="num price">₹{r.get("close", 0) or 0:.0f}</td>
+            <td class="num price">{_format_close(r.get("close"))}</td>
             <td class="{ma_cls}">{_html.escape(ma_text)}</td>
             <td class="{poc_cls}">{"Above" if above_poc else "Below"}</td>
             <td class="{bothma_cls}">{"YES" if both_ma else "NO"}</td>
@@ -2023,12 +2043,13 @@ def generate_html_report(
     rows_html = ""
     # One cached FII/DII flow read per report — the app's cache-only fallback.
     flow = None
-    try:
-        from ..api.indian_market import fetch_fii_dii_history
+    if not is_us():
+        try:
+            from ..api.indian_market import fetch_fii_dii_history
 
-        flow = fetch_fii_dii_history(cache_only=True)
-    except Exception:
-        logger.debug("FII/DII flow cache read failed", exc_info=True)
+            flow = fetch_fii_dii_history(cache_only=True)
+        except Exception:
+            logger.debug("FII/DII flow cache read failed", exc_info=True)
     for i, r in enumerate(results, 1):
         rows_html += _result_row_html(r, threshold, news_map, fetch_news, flow, i)
 
@@ -2042,7 +2063,7 @@ def generate_html_report(
 {_css_block()}
 </style>
 </head>
-<body>
+<body data-price-limit="{"$100" if is_us() else "₹100"}">
 
 {_summary_header_html(title, now, results, passed, failed, threshold, meta, filters)}
 

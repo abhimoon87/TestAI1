@@ -1,11 +1,13 @@
 """
-Dynamic symbol fetcher for NSE/BSE universes.
-Fetches live symbol lists from NSE via nselib.
-BSE support is limited due to anti-scraping measures on bseindia.com.
+Dynamic symbol fetcher for Indian (NSE/BSE) and US universes.
+Indian lists come from NSE via nselib; US lists from Nasdaq Trader files.
 """
 
+import csv
+import io
 import json
 import logging
+import re
 import threading
 import time
 from datetime import date, timedelta
@@ -282,6 +284,7 @@ _FALLBACK_UNIVERSES = {
     "all_market": ("NIFTY_BROAD",),
     "unique_nse": ("NIFTY_BROAD",),
     "all_nse": ("NIFTY_BROAD",),
+    "us_all": ("ALL_STATIC",),
 }
 
 
@@ -626,6 +629,137 @@ def fetch_all_market_symbols() -> list[str]:
     return _fetch_with_cache(
         "all_market", _do, fallback=_get_static_fallback("all_market")
     )
+
+
+# ── US Market — Nasdaq Trader Symbol Files ───────────────────────────────────
+
+NASDAQ_LISTED_URL = "https://www.nasdaqtrader.com/dynamic/SymDir/nasdaqlisted.txt"
+OTHER_LISTED_URL = "https://www.nasdaqtrader.com/dynamic/SymDir/otherlisted.txt"
+_US_HEADERS = {"User-Agent": "scanner/1.0 (contact: scanner@example.com)"}
+# A truncated/blocked response must never overwrite the full universe.
+_MIN_FULL_US_SYMBOLS = 3500
+
+# ── Symbol file parsing / filtering ─────────────────────────────────────────
+
+# Non-common-stock securities by name.  "depositary shares" is matched
+# instead of "depositary" so American Depositary Shares (ADRs) stay in.
+_US_EXCLUDED_NAME_RE = re.compile(
+    r"\b(?:warrants?|units?|rights?|preferred|preference|notes?|bonds?|"
+    r"debentures?|subordinated|convertible|etn)\b"
+    r"|depositary shares|closed[- ]end|royalty trust|capital trust|\bfund\b",
+    re.IGNORECASE,
+)
+_US_SYMBOL_RE = re.compile(r"^[A-Z][A-Z0-9]{0,5}(?:-[A-Z0-9]{1,2})?$")
+
+
+def _read_symbol_rows(text: str) -> list[dict]:
+    """Parse a pipe-delimited Nasdaq Trader symbol file into row dicts."""
+    lines = [
+        ln
+        for ln in str(text or "").splitlines()
+        if ln.strip() and not ln.startswith("File Creation Time")
+    ]
+    if len(lines) < 2:
+        raise ValueError("empty symbol file")
+    return list(csv.DictReader(io.StringIO("\n".join(lines)), delimiter="|"))
+
+
+def _to_yahoo_symbol(raw_symbol: str) -> str:
+    """Share-class dots/slashes become Yahoo dashes: BRK.B -> BRK-B."""
+    return str(raw_symbol or "").strip().upper().replace(".", "-").replace("/", "-")
+
+
+def _is_common_stock(symbol: str, name: str, *, is_nasdaq: bool) -> bool:
+    """Whether a Nasdaq Trader row is a plain common-stock listing."""
+    sym = str(symbol or "").strip().upper()
+    if not sym or any(ch in sym for ch in "$+=^ "):
+        return False
+    out = _to_yahoo_symbol(sym)
+    if not _US_SYMBOL_RE.match(out):
+        return False
+    if _US_EXCLUDED_NAME_RE.search(str(name or "")):
+        return False
+    return True
+
+
+def parse_nasdaq_listed(text: str) -> list[str]:
+    """Extract common-stock symbols from nasdaqlisted.txt."""
+    symbols = []
+    for row in _read_symbol_rows(text):
+        if (
+            row.get("Test Issue", "N").strip().upper() == "Y"
+            or row.get("ETF", "N").strip().upper() == "Y"
+            or row.get("NextShares", "N").strip().upper() == "Y"
+        ):
+            continue
+        sym = row.get("Symbol", "")
+        if _is_common_stock(sym, row.get("Security Name", ""), is_nasdaq=True):
+            symbols.append(_to_yahoo_symbol(sym))
+    return sorted(set(symbols))
+
+
+def parse_other_listed(text: str) -> list[str]:
+    """Extract common-stock symbols from otherlisted.txt (NYSE/AMEX/Arca/etc)."""
+    symbols = []
+    for row in _read_symbol_rows(text):
+        if (
+            row.get("Test Issue", "N").strip().upper() == "Y"
+            or row.get("ETF", "N").strip().upper() == "Y"
+        ):
+            continue
+        # NASDAQ Symbol flags warrants/rights/units (+, ^, =) and preferreds;
+        # ACT Symbol carries the exchange's primary notation (BRK.B).
+        nasdaq_sym = row.get("NASDAQ Symbol", "")
+        if any(ch in nasdaq_sym for ch in "$+=^"):
+            continue
+        sym = row.get("ACT Symbol", "")
+        if _is_common_stock(sym, row.get("Security Name", ""), is_nasdaq=False):
+            symbols.append(_to_yahoo_symbol(sym))
+    return sorted(set(symbols))
+
+
+def _get_static_fallback(key: str = "us_all") -> list:
+    """Static S&P 500 + Nasdaq 100 + Dow 30 union used when live fetch fails."""
+    try:
+        from ..shared import universes
+
+        return list(universes.ALL_STATIC)
+    except Exception:
+        logger.info("Static fallback import failed for key=%s", key, exc_info=True)
+        return []
+
+
+def _fetch_us_live() -> list[str]:
+    """Download + parse both Nasdaq Trader symbol files."""
+    import requests
+
+    resp = requests.get(NASDAQ_LISTED_URL, headers=_US_HEADERS, timeout=20)
+    resp.raise_for_status()
+    nasdaq = parse_nasdaq_listed(resp.text)
+
+    resp = requests.get(OTHER_LISTED_URL, headers=_US_HEADERS, timeout=20)
+    resp.raise_for_status()
+    other = parse_other_listed(resp.text)
+
+    symbols = sorted(set(nasdaq) | set(other))
+    if len(symbols) < _MIN_FULL_US_SYMBOLS:
+        raise ValueError(
+            f"partial US symbol lists returned only {len(symbols)} symbols "
+            f"(<{_MIN_FULL_US_SYMBOLS})"
+        )
+    return symbols
+
+
+def fetch_us_all() -> list[str]:
+    """Fetch all US common-stock symbols (Nasdaq Trader, 4h cached).
+
+    Falls back to the static S&P 500 + Nasdaq 100 + Dow 30 union when the
+    live fetch fails, so scans still work offline.
+    """
+    return _fetch_with_cache(
+        "us_all", _fetch_us_live, fallback=_get_static_fallback("us_all")
+    )
+
 
 
 if __name__ == "__main__":

@@ -15,6 +15,7 @@ import threading
 
 import flet as ft
 
+from ..shared.market import is_us
 from .ui_kit import (
     RADIUS_LG,
     RADIUS_MD,
@@ -333,8 +334,9 @@ class PanelsViewMixin:
         from ..api.channels import exa_search
 
         self._panel_loading("research", "Searching the web…")
+        market_hint = "US" if is_us() else "NSE"
         self._start_panel(
-            lambda: exa_search(f"{ticker} NSE stock news catalyst", 5),
+            lambda: exa_search(f"{ticker} {market_hint} stock news catalyst", 5),
             self._show_research,
         )
 
@@ -389,7 +391,7 @@ class PanelsViewMixin:
 
     def _show_extra(self, ticker: str, kind: str):
         """On-demand Market Lens panel: sector peers or quarterly financials."""
-        if getattr(self, "_extra_loading", False):
+        if is_us() or getattr(self, "_extra_loading", False):
             return
         self._extra_loading = True
         from ..api.market_lens import get_peers, get_quarterly

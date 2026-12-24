@@ -37,6 +37,7 @@ import pandas as pd
 
 from ..shared import db
 from ..shared.cache import TTLCache
+from ..shared.market import is_us
 from .yahoo_symbol import yf_quote_variants
 
 logger = logging.getLogger(__name__)
@@ -107,6 +108,7 @@ _FUND_SCORE_FIELDS = ("pe_ratio", "eps_growth", "rev_growth", "roe")
 # Which score fields each provider can fill — lets the chain skip any
 # provider that cannot add anything new (and stop once all fields are set).
 _PROVIDER_FIELDS: dict[str, tuple[str, ...]] = {
+    "sec_edgar": _FUND_SCORE_FIELDS,
     "finnhub": _FUND_SCORE_FIELDS,
     "alpha_vantage": _FUND_SCORE_FIELDS,
     "screener": ("pe_ratio", "roe"),
@@ -599,12 +601,14 @@ def _fetch_yfinance(ticker: str, period: str) -> pd.DataFrame | None:
     except ImportError:
         return None
 
-    try:
-        from .symbol_fetcher import get_bse_scrip_code
+    bse_code = None
+    if not is_us():
+        try:
+            from .symbol_fetcher import get_bse_scrip_code
 
-        bse_code = get_bse_scrip_code(ticker)
-    except Exception:
-        bse_code = None
+            bse_code = get_bse_scrip_code(ticker)
+        except Exception:
+            bse_code = None
 
     for yf_ticker in yf_quote_variants(ticker, bse_code=bse_code):
         try:
@@ -728,8 +732,9 @@ _PERIOD_DAYS = {"6mo": 180, "1y": 365, "2y": 730, "3y": 1095, "5y": 1825}
 _RATE_LIMIT_LOCK = threading.Lock()
 _RATE_LIMITED_UNTIL: dict[str, float] = {}
 # Free tiers reset per minute/day; 60s lets the next scan or batch retry
-# instead of disabling the provider for the rest of the app session.
+# per-minute bursts, while daily quota exhaustion uses a 1h cooldown.
 _RATE_LIMIT_COOLDOWN_SECONDS = 60.0
+_DAILY_QUOTA_COOLDOWN_SECONDS = 3600.0
 _KEYED_OHLCV_PROVIDERS = ("twelvedata", "eodhd", "alphavantage")
 
 
@@ -744,16 +749,20 @@ def _provider_rate_limited(provider_name: str) -> bool:
         return True
 
 
-def _trip_provider_rate_limit(provider_name: str) -> None:
+def _trip_provider_rate_limit(
+    provider_name: str, cooldown: float = _RATE_LIMIT_COOLDOWN_SECONDS
+) -> None:
     now = time.monotonic()
+    target = now + cooldown
     with _RATE_LIMIT_LOCK:
-        first_trip = _RATE_LIMITED_UNTIL.get(provider_name, 0.0) <= now
-        _RATE_LIMITED_UNTIL[provider_name] = now + _RATE_LIMIT_COOLDOWN_SECONDS
+        prev = _RATE_LIMITED_UNTIL.get(provider_name, 0.0)
+        first_trip = prev <= now
+        _RATE_LIMITED_UNTIL[provider_name] = max(prev, target)
     if first_trip:
         logger.warning(
             "Provider %s hit rate/quota limit — skipping for %.0fs",
             provider_name,
-            _RATE_LIMIT_COOLDOWN_SECONDS,
+            cooldown,
         )
 
 
@@ -764,6 +773,42 @@ def _reset_provider_rate_limits() -> None:
 
 class ProviderFetchError(RuntimeError):
     """Keyed provider transport/auth/service failure (not a no-data answer)."""
+
+
+def _is_symbol_not_found_msg(msg: object) -> bool:
+    text = str(msg or "").lower()
+    return any(
+        needle in text
+        for needle in (
+            "not found",
+            "unknown symbol",
+            "invalid symbol",
+            "invalid api call",
+            "no data",
+            "symbol is missing",
+        )
+    )
+
+
+def _keyed_exchange_symbols(
+    ticker: str, primary_suffixes: tuple[str, ...], bse_code_suffix: str
+) -> list[str]:
+    bse_code = _bse_code_or_none(ticker)
+    symbols = [f"{ticker}{suffix}" for suffix in primary_suffixes]
+    if bse_code and bse_code != ticker:
+        symbols.append(f"{bse_code}{bse_code_suffix}")
+    return symbols
+
+
+def _keyed_symbols(ticker: str) -> list[str]:
+    """US symbol variants for keyed providers (bare; dotted class fallback)."""
+    sym = str(ticker or "").strip().upper()
+    if not sym:
+        return []
+    symbols = [sym]
+    if "-" in sym:
+        symbols.append(sym.replace("-", "."))
+    return symbols
 
 
 def _keyed_deadline(timeout_cap: float | None) -> float | None:
@@ -821,10 +866,11 @@ def _fetch_twelvedata(
     deadline = _keyed_deadline(timeout_cap)
     days = _PERIOD_DAYS.get(period, 365)
     outputsize = min(max(int(days * 0.75), 100), 5000)
-    bse_code = _bse_code_or_none(ticker)
-    symbols = [f"{ticker}:NSE", f"{ticker}:BSE"]
-    if bse_code and bse_code != ticker:
-        symbols.append(f"{bse_code}:BSE")
+    symbols = (
+        _keyed_symbols(ticker)
+        if is_us()
+        else _keyed_exchange_symbols(ticker, (":NSE", ":BSE"), ":BSE")
+    )
 
     failure: Exception | None = None
     for sym in symbols:
@@ -844,16 +890,24 @@ def _fetch_twelvedata(
             if resp.status_code == 429:
                 _trip_provider_rate_limit("twelvedata")
                 return None
+            if resp.status_code == 404:
+                continue
             resp.raise_for_status()
             payload = resp.json()
+            if not isinstance(payload, dict):
+                failure = ProviderFetchError(
+                    f"twelvedata unexpected payload for {sym}"
+                )
+                continue
             if payload.get("code") == 429:
                 _trip_provider_rate_limit("twelvedata")
                 return None
             code = payload.get("code")
             if code not in (None, 200):
-                failure = ProviderFetchError(
-                    f"twelvedata error for {sym}: {payload.get('message') or code}"
-                )
+                msg = payload.get("message") or code
+                if code == 404 or (code == 400 and _is_symbol_not_found_msg(msg)):
+                    continue
+                failure = ProviderFetchError(f"twelvedata error for {sym}: {msg}")
                 continue
             values = payload.get("values")
             if not isinstance(values, list):
@@ -873,6 +927,12 @@ def _fetch_twelvedata(
             finalized = _finalize_ohlcv_frame(df)
             if finalized is not None:
                 return finalized
+        except requests.HTTPError as e:
+            if e.response is not None and e.response.status_code == 404:
+                continue
+            logger.info("Twelve Data OHLCV failed for %s (%s): %s", ticker, sym, e)
+            failure = e
+            continue
         except Exception as e:
             logger.info("Twelve Data OHLCV failed for %s (%s): %s", ticker, sym, e)
             failure = e
@@ -894,10 +954,11 @@ def _fetch_eodhd(
     deadline = _keyed_deadline(timeout_cap)
     days = _PERIOD_DAYS.get(period, 365)
     start = (date.today() - timedelta(days=days)).isoformat()
-    bse_code = _bse_code_or_none(ticker)
-    symbols = [f"{ticker}.NSE", f"{ticker}.BSE"]
-    if bse_code and bse_code != ticker:
-        symbols.append(f"{bse_code}.BSE")
+    symbols = (
+        _keyed_symbols(ticker)
+        if is_us()
+        else _keyed_exchange_symbols(ticker, (".NSE", ".BSE"), ".BSE")
+    )
 
     failure: Exception | None = None
     for sym in symbols:
@@ -909,15 +970,21 @@ def _fetch_eodhd(
                 params={"api_token": api_key, "fmt": "json", "from": start},
                 timeout=_keyed_request_timeout(12, deadline),
             )
-            if resp.status_code in (402, 429):
+            if resp.status_code == 402:
+                _trip_provider_rate_limit("eodhd", _DAILY_QUOTA_COOLDOWN_SECONDS)
+                return None
+            if resp.status_code == 429:
                 _trip_provider_rate_limit("eodhd")
                 return None
+            if resp.status_code == 404:
+                continue
             resp.raise_for_status()
             rows = resp.json()
             if isinstance(rows, dict):
-                failure = ProviderFetchError(
-                    f"eodhd error for {sym}: {rows.get('error') or rows}"
-                )
+                err = rows.get("error") or rows.get("message") or rows
+                if _is_symbol_not_found_msg(err):
+                    continue
+                failure = ProviderFetchError(f"eodhd error for {sym}: {err}")
                 continue
             if not isinstance(rows, list):
                 failure = ProviderFetchError(f"eodhd unexpected payload for {sym}")
@@ -934,6 +1001,12 @@ def _fetch_eodhd(
             finalized = _finalize_ohlcv_frame(df)
             if finalized is not None:
                 return finalized
+        except requests.HTTPError as e:
+            if e.response is not None and e.response.status_code == 404:
+                continue
+            logger.info("EODHD OHLCV failed for %s (%s): %s", ticker, sym, e)
+            failure = e
+            continue
         except Exception as e:
             logger.info("EODHD OHLCV failed for %s (%s): %s", ticker, sym, e)
             failure = e
@@ -955,10 +1028,11 @@ def _fetch_alphavantage_ohlcv(
     deadline = _keyed_deadline(timeout_cap)
     days = _PERIOD_DAYS.get(period, 365)
     cutoff = pd.Timestamp(date.today() - timedelta(days=days))
-    bse_code = _bse_code_or_none(ticker)
-    symbols = [f"{ticker}.BSE"]
-    if bse_code and bse_code != ticker:
-        symbols.append(f"{bse_code}.BSE")
+    symbols = (
+        _keyed_symbols(ticker)
+        if is_us()
+        else _keyed_exchange_symbols(ticker, (".BSE",), ".BSE")
+    )
 
     failure: Exception | None = None
     for sym in symbols:
@@ -978,21 +1052,30 @@ def _fetch_alphavantage_ohlcv(
             if resp.status_code == 429:
                 _trip_provider_rate_limit("alphavantage")
                 return None
+            if resp.status_code == 404:
+                continue
             resp.raise_for_status()
             payload = resp.json()
-            if isinstance(payload, dict) and ("Note" in payload or "Information" in payload):
-                _trip_provider_rate_limit("alphavantage")
-                return None
             if not isinstance(payload, dict):
                 failure = ProviderFetchError(
                     f"alphavantage unexpected payload for {sym}"
                 )
                 continue
+            if "Information" in payload:
+                _trip_provider_rate_limit(
+                    "alphavantage", _DAILY_QUOTA_COOLDOWN_SECONDS
+                )
+                return None
+            if "Note" in payload:
+                _trip_provider_rate_limit("alphavantage")
+                return None
             ts = payload.get("Time Series (Daily)")
             if not isinstance(ts, dict) or not ts:
+                err_msg = payload.get("Error Message")
+                if err_msg and _is_symbol_not_found_msg(err_msg):
+                    continue
                 failure = ProviderFetchError(
-                    f"alphavantage error for {sym}: "
-                    f"{payload.get('Error Message') or 'no time series'}"
+                    f"alphavantage error for {sym}: {err_msg or 'no time series'}"
                 )
                 continue
             df = pd.DataFrame.from_dict(ts, orient="index").rename(
@@ -1010,6 +1093,12 @@ def _fetch_alphavantage_ohlcv(
                 trimmed = finalized[finalized.index >= cutoff]
                 if not trimmed.empty:
                     return trimmed
+        except requests.HTTPError as e:
+            if e.response is not None and e.response.status_code == 404:
+                continue
+            logger.info("Alpha Vantage OHLCV failed for %s (%s): %s", ticker, sym, e)
+            failure = e
+            continue
         except Exception as e:
             logger.info("Alpha Vantage OHLCV failed for %s (%s): %s", ticker, sym, e)
             failure = e
@@ -1089,8 +1178,8 @@ def _fetch_fundamentals_finnhub(ticker: str) -> dict | None:
     try:
         import requests
 
-        # Finnhub uses .NS suffix for NSE stocks
-        finnhub_ticker = f"{ticker}.NS"
+        # Finnhub uses .NS suffix for NSE stocks; US symbols stay bare
+        finnhub_ticker = str(ticker).strip().upper() if is_us() else f"{ticker}.NS"
         api_key = _get_api_key("FINNHUB_API_KEY")
 
         if not api_key:
@@ -1163,7 +1252,8 @@ def _fetch_fundamentals_alpha_vantage(ticker: str) -> dict | None:
             return None
 
         # Get overview data
-        url = f"https://www.alphavantage.co/query?function=OVERVIEW&symbol={ticker}.NS&apikey={api_key}"
+        av_symbol = str(ticker).strip().upper() if is_us() else f"{ticker}.NS"
+        url = f"https://www.alphavantage.co/query?function=OVERVIEW&symbol={av_symbol}&apikey={api_key}"
         resp = requests.get(url, timeout=10)
         data = resp.json()
 
@@ -1265,6 +1355,21 @@ def _fetch_fundamentals_yfinance(ticker: str) -> dict | None:
 
     except Exception as e:
         logger.info("yfinance fundamentals failed for %s: %s", ticker, e)
+        return None
+
+
+def _fetch_fundamentals_sec_edgar(ticker: str) -> dict | None:
+    """SEC EDGAR keyless XBRL company facts (contact email required)."""
+    try:
+        from .sec_edgar import fetch_sec_fundamentals
+
+        return fetch_sec_fundamentals(
+            ticker,
+            user_agent=_get_api_key("SEC_EDGAR_USER_AGENT"),
+            email=_get_api_key("SEC_EDGAR_EMAIL"),
+        )
+    except Exception as e:
+        logger.info("SEC EDGAR fundamentals failed for %s: %s", ticker, e)
         return None
 
 
@@ -1431,8 +1536,6 @@ class DataProvider:
         # working OHLC source.
         providers = [
             ("yfinance", lambda: _fetch_yfinance(ticker, period)),
-            ("jugaad", lambda: _fetch_jugaad(ticker, period)),
-            ("nselib", lambda: _fetch_nselib(ticker, period)),
             (
                 "twelvedata",
                 lambda: _fetch_twelvedata(
@@ -1440,17 +1543,25 @@ class DataProvider:
                 ),
             ),
             (
-                "eodhd",
-                lambda: _fetch_eodhd(ticker, period, timeout_cap=provider_timeout),
-            ),
-            (
                 "alphavantage",
                 lambda: _fetch_alphavantage_ohlcv(
                     ticker, period, timeout_cap=provider_timeout
                 ),
             ),
-            ("marketlens", lambda: _fetch_marketlens_price(ticker, period)),
         ]
+        if not is_us():
+            # India adds NSE-native fallbacks and the optional EODHD key
+            providers[1:1] = [
+                ("jugaad", lambda: _fetch_jugaad(ticker, period)),
+                ("nselib", lambda: _fetch_nselib(ticker, period)),
+            ]
+            providers[4:4] = [
+                (
+                    "eodhd",
+                    lambda: _fetch_eodhd(ticker, period, timeout_cap=provider_timeout),
+                ),
+            ]
+            providers.append(("marketlens", lambda: _fetch_marketlens_price(ticker, period)))
 
         for name, fetch_fn in providers:
             if name in skip:
@@ -1517,9 +1628,14 @@ class DataProvider:
 
         providers = [
             ("yfinance", lambda: _fetch_yfinance_index(ticker, period)),
-            ("jugaad", lambda: _fetch_jugaad_index(ticker, period)),
-            ("marketlens", lambda: _fetch_marketlens_index(ticker, period)),
         ]
+        if not is_us():
+            providers.extend(
+                [
+                    ("jugaad", lambda: _fetch_jugaad_index(ticker, period)),
+                    ("marketlens", lambda: _fetch_marketlens_index(ticker, period)),
+                ]
+            )
 
         for name, fetch_fn in providers:
             try:
@@ -1575,11 +1691,18 @@ class DataProvider:
         providers = [
             ("finnhub", lambda: _fetch_fundamentals_finnhub(ticker)),
             ("alpha_vantage", lambda: _fetch_fundamentals_alpha_vantage(ticker)),
-            ("screener", lambda: _fetch_fundamentals_screener(ticker)),
-            ("marketlens", lambda: _fetch_fundamentals_marketlens(ticker)),
             ("yfinance", lambda: _fetch_fundamentals_yfinance(ticker)),
-            ("nselib", lambda: _fetch_fundamentals_nselib(ticker)),
         ]
+        if is_us():
+            providers.insert(
+                0, ("sec_edgar", lambda: _fetch_fundamentals_sec_edgar(ticker))
+            )
+        else:
+            providers[2:2] = [
+                ("screener", lambda: _fetch_fundamentals_screener(ticker)),
+                ("marketlens", lambda: _fetch_fundamentals_marketlens(ticker)),
+            ]
+            providers.append(("nselib", lambda: _fetch_fundamentals_nselib(ticker)))
 
         merged: dict = {}
         contributors: list[str] = []

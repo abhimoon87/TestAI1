@@ -17,6 +17,7 @@ from typing import ClassVar
 import flet as ft
 
 from .. import __version__
+from ..shared.market import is_us, profile
 from .ui_kit import (
     RADIUS_MD,
     RADIUS_SM,
@@ -237,11 +238,26 @@ class SettingsViewMixin:
             vertical_alignment=ft.CrossAxisAlignment.CENTER,
         )
 
+    def _active_settings_spec(self):
+        """Declarative spec for the active market (hides India-only bits)."""
+        hero = profile().hero_label
+        spec = []
+        for title, fields in self._SETTINGS_SPEC:
+            if is_us() and title.startswith("Market Lens"):
+                continue
+            rows = []
+            for key, label, kind, lo, hi in fields:
+                if key == "index_regime_filter":
+                    label = f"Index regime gate ({hero} close > EMA)"
+                rows.append((key, label, kind, lo, hi))
+            spec.append((title, rows))
+        return spec
+
     def _build_settings_view(self):
         c = self.theme_colors
         self._settings_inputs = {}
         cards = []
-        for title, fields in self._SETTINGS_SPEC:
+        for title, fields in self._active_settings_spec():
             rows = [
                 self._settings_input(key, label, kind, lo, hi)
                 for key, label, kind, lo, hi in fields

@@ -43,6 +43,7 @@ from ..shared.constants import (
     STALE_MEMBER_MAX_AGE_DAYS,
     TICKER_TIMEOUT,
 )
+from ..shared.market import is_us, profile
 from ..shared.trace import trace
 from ..shared.universes import (
     SUSPENDED_OR_DELISTED,
@@ -830,7 +831,7 @@ class ScannerEngine:
                 + ", ".join(f"{t} ({SUSPENDED_OR_DELISTED[t]})" for t in dead_members),
             )
 
-        if settings.get("use_market_lens", True):
+        if not is_us() and settings.get("use_market_lens", True):
             try:
                 from ..api.market_lens import filter_universe
 
@@ -867,7 +868,10 @@ class ScannerEngine:
         )
 
         self._progress(0.0, f"Fetching {index_symbol} index...")
-        index_df = fetch_index_data(f"^{index_symbol}", period=period)
+        index_ticker = (
+            index_symbol if str(index_symbol).startswith("^") else f"^{index_symbol}"
+        )
+        index_df = fetch_index_data(index_ticker, period=period)
         if index_df is not None:
             self._log(f"{index_symbol} index loaded ({len(index_df)} bars)")
         else:
@@ -930,7 +934,11 @@ class ScannerEngine:
                 else:
                     self._log(
                         f"  \u26a0 {len(missing_final)} tickers unavailable on all providers "
-                        "(yfinance, jugaad-data, nselib, marketlens)"
+                        + (
+                            "(yfinance, Twelve Data, Alpha Vantage)"
+                            if is_us()
+                            else "(yfinance, jugaad-data, nselib, marketlens)"
+                        )
                     )
         else:
             self._log(f"  Total stocks:  {len(tickers)}")
@@ -1129,18 +1137,19 @@ class ScannerEngine:
         if _own_executor:
             # One slot per future (6 providers + shariah) — a fresh pool,
             # so no queueing.
-            executor = ThreadPoolExecutor(max_workers=7)
+            executor = ThreadPoolExecutor(max_workers=5 if is_us() else 7)
         try:
             if settings.get("use_market_sentiment", True):
                 futures[executor.submit(_fetch_sentiment)] = "sentiment"
             if settings.get("use_social_sentiment", True):
                 futures[executor.submit(_fetch_social)] = "social"
-            if settings.get("use_indian_market", True):
-                futures[executor.submit(_fetch_indian_market)] = "india"
-            if settings.get("use_indian_fundamentals", True):
-                futures[executor.submit(_fetch_indian_fundamentals)] = "india_fund"
-            if settings.get("use_market_lens", True):
-                futures[executor.submit(_fetch_market_lens)] = "mlens"
+            if not is_us():
+                if settings.get("use_indian_market", True):
+                    futures[executor.submit(_fetch_indian_market)] = "india"
+                if settings.get("use_indian_fundamentals", True):
+                    futures[executor.submit(_fetch_indian_fundamentals)] = "india_fund"
+                if settings.get("use_market_lens", True):
+                    futures[executor.submit(_fetch_market_lens)] = "mlens"
             if settings.get("use_insider_data", True):
                 futures[executor.submit(_fetch_insider)] = "insider"
 
@@ -1260,6 +1269,56 @@ class ScannerEngine:
 
         return enriched
 
+    def _finalize_scan_outcome(
+        self,
+        result: ScanResult,
+        universe: str,
+        tickers: list[str],
+        settings: dict,
+        elapsed: float,
+        prefix: str,
+    ) -> None:
+        """Surface late stop requests and emit the final scan summary log."""
+        if self._cancel_event.is_set():
+            result.cancelled = True
+
+        if result.cancelled:
+            logger.info(
+                "%s_cancelled: universe=%s elapsed=%.1fs results=%d",
+                prefix,
+                universe,
+                elapsed,
+                len(result.results),
+            )
+        elif result.error:
+            logger.info(
+                "%s_error: universe=%s elapsed=%.1fs error=%s",
+                prefix,
+                universe,
+                elapsed,
+                result.error,
+            )
+        else:
+            logger.info(
+                "%s_completed: universe=%s elapsed=%.1fs tickers=%d results=%d "
+                "passed=%d filtered=%d bull=%d bear=%d",
+                prefix,
+                universe,
+                elapsed,
+                len(tickers),
+                len(result.results),
+                len(
+                    [
+                        r
+                        for r in result.results
+                        if r["total"] >= settings.get("min_score", 50)
+                    ]
+                ),
+                result.filtered_out,
+                result.direction_counts.get("Bull", 0),
+                result.direction_counts.get("Bear", 0),
+            )
+
     @trace(level=logging.INFO, log_args=True)
     def scan(
         self,
@@ -1268,7 +1327,7 @@ class ScannerEngine:
         period: str = "1y",
         timeframe: str = "D",
         trend_filter: str = "All",
-        index_symbol: str = "NSEI",
+        index_symbol: str | None = None,
     ) -> ScanResult:
         """
         Run a full scan.
@@ -1288,6 +1347,8 @@ class ScannerEngine:
         Returns:
             ScanResult with results list and metadata
         """
+        if index_symbol is None:
+            index_symbol = profile().default_index_symbol
         timeframe = _scan_timeframe(settings, timeframe)
         result = ScanResult()
         import time as _time
@@ -1301,6 +1362,39 @@ class ScannerEngine:
             trend_filter,
             settings.get("min_score", 50),
         )
+
+        tickers: list[str] = []
+        try:
+            return self._scan_impl(
+                universe,
+                settings,
+                period,
+                timeframe,
+                trend_filter,
+                index_symbol,
+                result,
+                tickers,
+                t_start,
+            )
+        finally:
+            # Clear only after this run finishes so cancel() called before the
+            # scan reached its download phase (the UI's Stop-during-startup race)
+            # is honored instead of being wiped at entry. Keeps the engine reusable.
+            self._cancel_event.clear()
+
+    def _scan_impl(
+        self,
+        universe: str,
+        settings: ScannerSettings,
+        period: str,
+        timeframe: str,
+        trend_filter: str,
+        index_symbol: str,
+        result: ScanResult,
+        tickers: list[str],
+        t_start: float,
+    ) -> ScanResult:
+        import time as _time
 
         try:
             tickers, index_df, global_data, is_large = self._prepare_scan(
@@ -1318,7 +1412,11 @@ class ScannerEngine:
             self._progress(0.05, f"Batch downloading {len(tickers)} stocks...")
             self._log(
                 f"Batch downloading {len(tickers)} stocks via yfinance "
-                "(fallback: jugaad-data/nselib/marketlens)..."
+                + (
+                    "(fallback: Twelve Data/Alpha Vantage)..."
+                    if is_us()
+                    else "(fallback: jugaad-data/nselib/marketlens)..."
+                )
             )
             reset_negative_skips()
             batch_data = fetch_batch_yfinance(
@@ -1328,12 +1426,20 @@ class ScannerEngine:
                 cancel_event=self._cancel_event,
                 on_fallback_progress=lambda done, total: self._progress(
                     0.08 + 0.01 * (done / max(total, 1)),
-                    f"Fallback fetch {done}/{total} (jugaad/nselib/marketlens)",
+                    (
+                        f"Fallback fetch {done}/{total} (Twelve Data/Alpha Vantage)"
+                        if is_us()
+                        else f"Fallback fetch {done}/{total} (jugaad/nselib/marketlens)"
+                    ),
                 ),
                 on_keyed_fallback_progress=lambda done, total: self._progress(
                     0.09 + 0.01 * (done / max(total, 1)),
                     f"Keyed fallback fetch {done}/{total} "
-                    "(Twelve Data/EODHD/Alpha Vantage)",
+                    + (
+                        "(Twelve Data/Alpha Vantage)"
+                        if is_us()
+                        else "(Twelve Data/EODHD/Alpha Vantage)"
+                    ),
                 ),
             )
             if len(batch_data) < len(tickers):
@@ -1472,52 +1578,9 @@ class ScannerEngine:
             self._log(f"\nERROR: {type(e).__name__}: {e}")
             logger.exception("Scan failed")
 
-        # A user stop can land while the batch download winds down without
-        # another ticker/chunk to iterate (the generator stops cleanly before
-        # the loop body's own cancel check runs), leaving an empty result
-        # with cancelled=False. Always surface a requested stop.
-        if self._cancel_event.is_set():
-            result.cancelled = True
-
-        elapsed = _time.monotonic() - t_start
-        if result.cancelled:
-            logger.info(
-                "scan_cancelled: universe=%s elapsed=%.1fs results=%d",
-                universe,
-                elapsed,
-                len(result.results),
-            )
-        elif result.error:
-            logger.info(
-                "scan_error: universe=%s elapsed=%.1fs error=%s",
-                universe,
-                elapsed,
-                result.error,
-            )
-        else:
-            logger.info(
-                "scan_completed: universe=%s elapsed=%.1fs tickers=%d results=%d "
-                "passed=%d filtered=%d bull=%d bear=%d",
-                universe,
-                elapsed,
-                len(tickers),
-                len(result.results),
-                len(
-                    [
-                        r
-                        for r in result.results
-                        if r["total"] >= settings.get("min_score", 50)
-                    ]
-                ),
-                result.filtered_out,
-                result.direction_counts.get("Bull", 0),
-                result.direction_counts.get("Bear", 0),
-            )
-
-        # Clear only after this run finishes so cancel() called before the
-        # scan reached its download phase (the UI's Stop-during-startup race)
-        # is honored instead of being wiped at entry. Keeps the engine reusable.
-        self._cancel_event.clear()
+        self._finalize_scan_outcome(
+            result, universe, tickers, settings, _time.monotonic() - t_start, "scan"
+        )
         return result
 
     @trace(level=logging.INFO, log_args=True)
@@ -1528,7 +1591,7 @@ class ScannerEngine:
         period: str = "1y",
         timeframe: str = "D",
         trend_filter: str = "All",
-        index_symbol: str = "NSEI",
+        index_symbol: str | None = None,
         on_batch: Callable[[list[dict]], None] | None = None,
     ) -> ScanResult:
         """
@@ -1543,6 +1606,8 @@ class ScannerEngine:
         then after all chunks enrich the global top-200 and emit an update
         batch (existing rows are replaced in-place in the UI).
         """
+        if index_symbol is None:
+            index_symbol = profile().default_index_symbol
         timeframe = _scan_timeframe(settings, timeframe)
         batch_cb = on_batch
         result = ScanResult()
@@ -1557,6 +1622,39 @@ class ScannerEngine:
             trend_filter,
             settings.get("min_score", 50),
         )
+
+        tickers: list[str] = []
+        try:
+            return self._scan_stream_impl(
+                universe,
+                settings,
+                period,
+                timeframe,
+                trend_filter,
+                index_symbol,
+                batch_cb,
+                result,
+                tickers,
+                t_start,
+            )
+        finally:
+            # See scan(): clear after completion, never at entry.
+            self._cancel_event.clear()
+
+    def _scan_stream_impl(
+        self,
+        universe: str,
+        settings: ScannerSettings,
+        period: str,
+        timeframe: str,
+        trend_filter: str,
+        index_symbol: str,
+        batch_cb: Callable[[list[dict]], None] | None,
+        result: ScanResult,
+        tickers: list[str],
+        t_start: float,
+    ) -> ScanResult:
+        import time as _time
 
         try:
             t_phase = _time.monotonic()
@@ -1607,12 +1705,20 @@ class ScannerEngine:
                 cancel_event=self._cancel_event,
                 on_fallback_progress=lambda done, total: self._progress(
                     0.08 + 0.01 * (done / max(total, 1)),
-                    f"Fallback fetch {done}/{total} (jugaad/nselib/marketlens)",
+                    (
+                        f"Fallback fetch {done}/{total} (Twelve Data/Alpha Vantage)"
+                        if is_us()
+                        else f"Fallback fetch {done}/{total} (jugaad/nselib/marketlens)"
+                    ),
                 ),
                 on_keyed_fallback_progress=lambda done, total: self._progress(
                     0.09 + 0.01 * (done / max(total, 1)),
                     f"Keyed fallback fetch {done}/{total} "
-                    "(Twelve Data/EODHD/Alpha Vantage)",
+                    + (
+                        "(Twelve Data/Alpha Vantage)"
+                        if is_us()
+                        else "(Twelve Data/EODHD/Alpha Vantage)"
+                    ),
                 ),
             ):
                 if self._cancel_event.is_set():
@@ -1738,47 +1844,12 @@ class ScannerEngine:
             self._log(f"\nERROR: {type(e).__name__}: {e}")
             logger.exception("Stream scan failed")
 
-        # Same wind-down guarantee as scan(): if the user cancelled while the
-        # stream was between/inside batches (loop exited via generator stop,
-        # not via the loop-top check), report it as cancelled.
-        if self._cancel_event.is_set():
-            result.cancelled = True
-
-        elapsed = _time.monotonic() - t_start
-        if result.cancelled:
-            logger.info(
-                "stream_scan_cancelled: universe=%s elapsed=%.1fs results=%d",
-                universe,
-                elapsed,
-                len(result.results),
-            )
-        elif result.error:
-            logger.info(
-                "stream_scan_error: universe=%s elapsed=%.1fs error=%s",
-                universe,
-                elapsed,
-                result.error,
-            )
-        else:
-            logger.info(
-                "stream_scan_completed: universe=%s elapsed=%.1fs tickers=%d results=%d "
-                "passed=%d filtered=%d bull=%d bear=%d",
-                universe,
-                elapsed,
-                len(tickers),
-                len(result.results),
-                len(
-                    [
-                        r
-                        for r in result.results
-                        if r["total"] >= settings.get("min_score", 50)
-                    ]
-                ),
-                result.filtered_out,
-                result.direction_counts.get("Bull", 0),
-                result.direction_counts.get("Bear", 0),
-            )
-
-        # See scan(): clear after completion, never at entry.
-        self._cancel_event.clear()
+        self._finalize_scan_outcome(
+            result,
+            universe,
+            tickers,
+            settings,
+            _time.monotonic() - t_start,
+            "stream_scan",
+        )
         return result

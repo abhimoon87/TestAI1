@@ -1620,7 +1620,6 @@ class TestBseBoPass:
 
         def fail_via_keyed(ticker, period, **kwargs):
             kwargs["failed_providers"].append("twelvedata")
-            return None
 
         mock_provider = MagicMock()
         mock_provider.fetch_stock.side_effect = fail_via_keyed

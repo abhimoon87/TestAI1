@@ -13,6 +13,7 @@ import threading
 
 from ..backend.settings_store import save_settings
 from ..shared.constants import NEWS_PREFETCH_TOP
+from ..shared.market import profile
 
 logger = logging.getLogger(__name__)
 
@@ -98,13 +99,14 @@ class ScanOrchestrationMixin:
         try:
             from ..backend.scanner_engine import ScannerEngine
 
-            universe_name = self.universe_dd.value or "NIFTY 50"
+            universe_name = self.universe_dd.value or profile().default_universe
             settings = dict(self.settings)
 
             engine = ScannerEngine()
-            self._scan_engine = engine
-            if getattr(self, "_stop_requested", False):
-                engine.cancel()
+            with self._scan_lock:
+                self._scan_engine = engine
+                if getattr(self, "_stop_requested", False):
+                    engine.cancel()
             engine.set_progress_callback(
                 lambda p, m: self._throttle(
                     "progress",
@@ -125,7 +127,9 @@ class ScanOrchestrationMixin:
                 period=settings.get("data_period", "1y"),
                 timeframe=settings.get("timeframe", "D"),
                 trend_filter=settings.get("trend_filter", "All"),
-                index_symbol=settings.get("index_symbol", "NSEI"),
+                index_symbol=settings.get(
+                    "index_symbol", profile().default_index_symbol
+                ),
                 on_batch=_on_batch,
             )
 
@@ -283,7 +287,7 @@ class ScanOrchestrationMixin:
         with self._results_lock:
             snapshot = list(self.all_results)
         self._persist_results_bg(snapshot)
-        # The scan just re-fetched NIFTY through the provider chain — refresh
+        # The scan just re-fetched the market index — refresh
         # the hero readout from that cache (fast, mostly disk reads).
         threading.Thread(target=self._warm_market, daemon=True).start()
         # Prefetch the top-scored rows' news in the background so clicking a

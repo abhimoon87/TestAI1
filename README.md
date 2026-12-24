@@ -1,6 +1,6 @@
 # HMAxEMA Stock Scanner
 
-HMAxEMA is a desktop app that screens Indian stocks (NSE/BSE) for swing trades. It runs the HMA × EMA crossover strategy from the TradingView Pine script in [`HMA_EMA_Swing_Strategy_v2.pine`](HMA_EMA_Swing_Strategy_v2.pine), scoring each stock out of 100 across 10 factors.
+HMAxEMA is a desktop app that screens Indian (NSE/BSE) and US stocks for swing trades, with a sidebar toggle to switch markets (defaults to India). It runs the HMA × EMA crossover strategy from the TradingView Pine script in [`HMA_EMA_Swing_Strategy_v2.pine`](HMA_EMA_Swing_Strategy_v2.pine), scoring each stock out of 100 across 10 factors.
 
 There's a dark-themed GUI built with Flet, an interactive CLI, and a headless engine you can drive from your own code. Scans export to HTML or CSV, and a full backtesting engine is included.
 
@@ -8,7 +8,7 @@ There's a dark-themed GUI built with Flet, an interactive CLI, and a headless en
 
 ## Features
 
-- **Scan universes** — NIFTY 50, BANK NIFTY, sector indices, FnO stocks, BSE indices, or the full live market (~5,900 NSE+BSE symbols), resolved from NSE at scan time.
+- **Scan universes** — India: NIFTY 50, BANK NIFTY, sector indices, FnO stocks, BSE indices, or the full live market (~5,900 NSE+BSE symbols). US: S&P 500, NASDAQ 100, DOW 30, or the full live US list. Resolved at scan time with static fallbacks.
 - **Three-stage pipeline**:
   1. *Stock filter* — recent bullish MA crossover
   2. *Direction* — Bull / Bear
@@ -42,7 +42,7 @@ The GUI also needs a display server.
 | Headless scan from code | `ScannerEngine().scan(...)` — see `scanner/backend/scanner_engine.py` |
 | Backtest with options | `python -m scanner.backend.backtest --years 3` |
 
-In the GUI, pick a universe, timeframe (Daily/Weekly/Monthly), data period, an optional trend filter, and a min score threshold, then hit RUN SCAN. Results stream into the table as they arrive — click a header to sort, use the search box to filter, and export HTML or CSV from the top bar. The Import watchlist button scans your own ticker list straight from a CSV/TXT file, and every news panel has a copy button for its ticker.
+In the GUI, pick the market (India or US), a universe, timeframe (Daily/Weekly/Monthly), data period, an optional trend filter, and a min score threshold, then hit RUN SCAN. Results stream into the table as they arrive — click a header to sort, use the search box to filter, and export HTML or CSV from the top bar. The Import watchlist button scans your own ticker list straight from a CSV/TXT file, and every news panel has a copy button for its ticker. Switching markets updates universes, currency, timezone, indices, settings and scan history for that market.
 
 Whatever you choose is saved to `scanner/scanner.db` (the settings store).
 
@@ -73,8 +73,10 @@ If you live on the keyboard: `Ctrl+K` opens the command palette, `Ctrl+R` runs o
 | `scanner/shared/indicators.py` | Vectorized pandas/numpy indicators used by scoring & backtest |
 | `scanner/api/data_fetcher.py` | Batch downloads (200/chunk, 8 parallel), weekly/monthly resampling, batch **fallback pass** via NSE providers |
 | `scanner/api/data_providers.py` | `DataProvider` class with provider fallback chains + disk cache |
-| `scanner/api/symbol_fetcher.py` | Live NSE/BSE symbol lists (4 h cache, static fallbacks) |
-| `scanner/shared/universes.py` | ~20 static universes, sector map/colors, live-universe resolution |
+| `scanner/api/symbol_fetcher.py` | Live NSE/BSE and US symbol lists (4 h cache, static fallbacks) |
+| `scanner/api/sec_edgar.py` | Keyless US fundamentals adapter (SEC EDGAR company facts) |
+| `scanner/shared/market.py` | Active market profile (India/US): labels, currency, timezone, indices, defaults, ticker rules |
+| `scanner/shared/universes.py` | Static universes per market, sector map/colors, live-universe resolution |
 | `scanner/backend/backtest.py` | Daily-screener backtest engine (`python -m scanner.backend.backtest`) |
 | `scanner/backend/backtest_v2.py` | Weekly V4 Swing backtest engine (`python -m scanner.backend.backtest_v2`); reuses the v1 simulation/report pipeline |
 | `scanner/backend/report.py` | Self-contained HTML report generator + keyword news sentiment |
@@ -83,13 +85,13 @@ If you live on the keyboard: `Ctrl+K` opens the command palette, `Ctrl+R` runs o
 | `scanner/shared/cache.py` | Shared in-memory TTL cache |
 | `scanner/shared/themes.py` | Dark theme definition (Emerald palette, single variant) |
 
-Enrichment modules (all optional, all guarded, in `scanner/api/`): `market_sentiment.py`, `social_sentiment.py`, `indian_market.py`, `indian_fundamentals.py`, `insider_data.py`, `macro_data.py`, `free_apis.py`, `premium_finance.py`. Tests mirror the package layout under `scanner/tests/{api,backend,shared,ui}/`.
+Enrichment modules (all optional, all guarded, in `scanner/api/`): `market_sentiment.py`, `social_sentiment.py`, `indian_market.py`, `indian_fundamentals.py`, `insider_data.py`, `macro_data.py`, `free_apis.py`, `premium_finance.py`. US fundamentals chain: SEC EDGAR → Finnhub → Alpha Vantage → yfinance; US OHLCV keyed-chain: yfinance → Twelve Data → EODHD → Alpha Vantage. Tests mirror the package layout under `scanner/tests/{api,backend,shared,ui}/`.
 
 ### Scan pipeline (end to end)
 
-1. **Resolve universe** — static list, or live NSE/BSE symbol fetch (falls back to static if offline).
-2. **Fetch index** — NIFTY via `yfinance → jugaad-data` for relative-strength comparison.
-3. **Batch download** — OHLCV for every ticker through `yfinance`, 200 symbols at a time, 8 parallel with throttling. Anything yfinance misses gets retried through **jugaad-data → nselib → marketlens** (again 8 parallel, 10 s timeout per provider) — yfinance is skipped on the retry since it just failed at scale. When a scan misses a lot of tickers, the recovery pass first checks nselib's NSE mainboard list, so BSE-only symbols don't waste two failing calls each.
+1. **Resolve universe** — static list or live symbol fetch for the active market (falls back to static if offline).
+2. **Fetch index** — NIFTY (India) or S&P 500 (US) via `yfinance` (India falls back to `jugaad-data`) for relative-strength comparison.
+3. **Batch download** — OHLCV for every ticker through `yfinance`, 200 symbols at a time, 8 parallel with throttling. India misses are retried through **jugaad-data → nselib → marketlens** with a BSE-only `.BO` pass; US misses use keyed providers (Twelve Data → EODHD → Alpha Vantage) and skip NSE-only sources. When a scan misses a lot of tickers, the recovery pass first checks NSE mainboard membership for India.
 4. **Global enrichment (once)** — macro regime, forex, crypto fear/greed, commodity.
 5. **Per-stock pipeline** — `check_filter()` (recent crossover) → direction → (optional) 5 parallel provider enrichments → `compute_scores()`.
 6. **Fast mode (>500 tickers)** — score the technicals first (volume-profile POC skipped), then enrich the top 200 by score with fundamentals and sentiment.
@@ -156,6 +158,7 @@ Every known key is registered in `API_KEY_NAMES` in `scanner/backend/settings_st
 | Category | Keys |
 |---|---|
 | Finance / OHLCV | `FINNHUB_API_KEY`, `ALPHA_VANTAGE_API_KEY`, `TWELVE_DATA_API_KEY`, `EODHD_API_KEY` |
+| US fundamentals (SEC EDGAR) | `SEC_EDGAR_EMAIL`, `SEC_EDGAR_USER_AGENT` |
 | News | `MARKETAUX_API_KEY`, `NEWS_API_KEY`, `GNEWS_API_KEY` |
 | Social | `TWITTER_API_KEY`, `TWITTER_AUTH_TOKEN`, `TWITTER_CT0` |
 | Insider | `ALETHEIA_API_KEY`, `CONGRESS_API_KEY` |

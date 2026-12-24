@@ -10,9 +10,11 @@ logger = logging.getLogger(__name__)
 TIMEOUT = object()  # Sentinel for timed-out provider calls
 
 # Refcounted process-default socket timeout: overlapping call_with_timeout
-# workers must not restore each other's temporary value or leak it forever.
+# workers track their own deadline token so a short call exiting never leaves
+# a longer active call stuck at the shorter timeout (or leaks on exit).
 _timeout_lock = threading.Lock()
-_timeout_depth = 0
+_active_timeouts: dict[int, float] = {}
+_next_timeout_token = 0
 _saved_default_timeout: float | None = None
 
 
@@ -24,42 +26,48 @@ def call_with_timeout(fn, timeout: float):
     """
     import socket as _socket
 
-    global _timeout_depth, _saved_default_timeout
-
     result = [None]
     exc = [None]
 
-    def _enter_timeout():
-        global _timeout_depth, _saved_default_timeout
+    def _apply_effective_timeout() -> None:
+        if not _active_timeouts:
+            _socket.setdefaulttimeout(_saved_default_timeout)
+            return
+        target = min(_active_timeouts.values())
+        if _saved_default_timeout is not None:
+            target = min(target, _saved_default_timeout)
+        _socket.setdefaulttimeout(target)
+
+    def _enter_timeout() -> int:
+        global _next_timeout_token, _saved_default_timeout
         with _timeout_lock:
-            if _timeout_depth == 0:
+            if not _active_timeouts:
                 _saved_default_timeout = _socket.getdefaulttimeout()
+            _next_timeout_token += 1
+            token = _next_timeout_token
+            _active_timeouts[token] = timeout
             try:
-                cur = _socket.getdefaulttimeout()
-                if cur is None or timeout < cur:
-                    _socket.setdefaulttimeout(timeout)
+                _apply_effective_timeout()
             except Exception:
                 logger.debug("Failed to set socket timeout", exc_info=True)
-            _timeout_depth += 1
+            return token
 
-    def _exit_timeout():
-        global _timeout_depth
+    def _exit_timeout(token: int) -> None:
         with _timeout_lock:
-            _timeout_depth -= 1
-            if _timeout_depth == 0:
-                try:
-                    _socket.setdefaulttimeout(_saved_default_timeout)
-                except Exception:
-                    logger.debug("Failed to restore socket timeout", exc_info=True)
+            _active_timeouts.pop(token, None)
+            try:
+                _apply_effective_timeout()
+            except Exception:
+                logger.debug("Failed to restore socket timeout", exc_info=True)
 
     def _target():
-        _enter_timeout()
+        token = _enter_timeout()
         try:
             result[0] = fn()
         except Exception as e:
             exc[0] = e
         finally:
-            _exit_timeout()
+            _exit_timeout(token)
 
     t = threading.Thread(target=_target, daemon=True)
     t.start()

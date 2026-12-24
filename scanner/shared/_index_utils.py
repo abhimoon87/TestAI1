@@ -9,6 +9,8 @@ import logging
 
 import pandas as pd
 
+from .market import profile
+
 logger = logging.getLogger(__name__)
 
 
@@ -40,7 +42,7 @@ def _normalize_daily_index(df: pd.DataFrame) -> pd.DataFrame:
         except Exception:
             logger.info("Timezone localization to UTC failed", exc_info=True)
     try:
-        dates = idx.tz_convert("Asia/Kolkata").tz_localize(None).normalize()
+        dates = idx.tz_convert(profile().timezone).tz_localize(None).normalize()
     except Exception:
         dates = (
             idx.normalize()

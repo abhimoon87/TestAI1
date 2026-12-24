@@ -14,6 +14,7 @@ from dataclasses import dataclass
 import flet as ft
 
 from ..shared.constants import RESULT_COLS
+from ..shared.market import is_us
 
 # ── Animation presets ───────────────────────────────────────────────
 ANIM_FAST = ft.Animation(200, ft.AnimationCurve.EASE_OUT)
@@ -387,13 +388,17 @@ def parse_watchlist_text(text: str, limit: int = 1000) -> list[str]:
     """
     seen: set[str] = set()
     out: list[str] = []
+    us = is_us()
     for line in (text or "").splitlines():
         cell = line.split(",")[0].split(";")[0].strip().upper()
-        for suffix in (".NS", ".BO"):
-            if cell.endswith(suffix):
-                cell = cell[: -len(suffix)]
-                break
-        cell = cell.strip()
+        if us:
+            cell = cell.replace(".", "-").replace("/", "-")
+        else:
+            for suffix in (".NS", ".BO"):
+                if cell.endswith(suffix):
+                    cell = cell[: -len(suffix)]
+                    break
+            cell = cell.strip()
         if not cell or cell in seen or cell in _WATCHLIST_HEADERS:
             continue
         if not _WATCHLIST_TOKEN.match(cell):

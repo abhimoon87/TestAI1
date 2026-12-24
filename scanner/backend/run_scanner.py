@@ -1,6 +1,6 @@
 """
 HMAxEMA Stock Scanner — Main Runner
-Scans Indian stocks and scores them using the same engine as the Pine Script indicator.
+Scans the active market's stocks and scores them using the same engine as the Pine Script indicator.
 
 Usage:
     python -m scanner --cli
@@ -32,12 +32,17 @@ logger = logging.getLogger(__name__)
 
 
 def print_banner():
-    logger.info("""
+    from ..shared.market import profile
+
+    logger.info(
+        """
 ╔══════════════════════════════════════════════════════════════╗
-║          📊 HMAxEMA Stock Scanner — Indian Market           ║
+║          📊 HMAxEMA Stock Scanner — %s
 ║          Scoring engine mirrors Pine Script indicator        ║
 ╚══════════════════════════════════════════════════════════════╝
-    """)
+    """,
+        profile().label,
+    )
 
 
 def select_universe() -> tuple:
@@ -158,7 +163,9 @@ def run_scan():
     settings["data_period"] = period
     settings["timeframe"] = timeframe
     trend_filter = _parse_trend_filter(sys.argv)
-    index_symbol = settings.get("index_symbol", "NSEI")
+    from ..shared.market import profile
+
+    index_symbol = settings.get("index_symbol", profile().default_index_symbol)
 
     tf_names = {"D": "Daily", "W": "Weekly", "M": "Monthly"}
     logger.info("\n━━━ Configuration ━━━")

@@ -1237,3 +1237,17 @@ def test_scan_stream_keyed_fallback_progress_is_monotonic(monkeypatch):
     )
     assert "Twelve Data" in fallback_events[2][1]
     assert "jugaad/nselib/marketlens" in fallback_events[0][1]
+
+
+def test_scan_stream_clears_cancel_event_on_unhandled_error(monkeypatch):
+    """scan_stream always clears _cancel_event in finally, even if an error escapes."""
+    engine = ScannerEngine()
+    engine.cancel()
+    monkeypatch.setattr(
+        engine,
+        "_scan_stream_impl",
+        lambda *a, **k: (_ for _ in ()).throw(RuntimeError("unexpected")),
+    )
+    with pytest.raises(RuntimeError, match="unexpected"):
+        engine.scan_stream("TEST", dict(DEFAULT_SETTINGS), index_symbol="NSEI")
+    assert not engine._cancel_event.is_set()

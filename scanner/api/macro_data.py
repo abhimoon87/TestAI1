@@ -212,14 +212,21 @@ def fetch_econdb_data(api_key: str | None = None) -> EcondbData | None:
         logger.debug("Econdb: No API key provided, skipping")
         return None
 
-    cache_k = hashlib.md5(b"econdb:global", usedforsecurity=False).hexdigest()
+    from ..shared.market import is_us
+
+    cache_k = hashlib.md5(
+        f"econdb:{'us' if is_us() else 'in'}".encode(), usedforsecurity=False
+    ).hexdigest()
     cached = _MACRO_CACHE.get(cache_k)
     if cached:
         return EcondbData(**cached, cached=True)
 
     try:
         # Econdb provides pre-built macro bundles
-        url = "https://api.econdb.com/v1/series/US10Y,CL1.1,INREALGDPGR,INCPALTTM01IXNBY,INRREPRTD"
+        if is_us():
+            url = "https://api.econdb.com/v1/series/US10Y,CL1.1"
+        else:
+            url = "https://api.econdb.com/v1/series/US10Y,CL1.1,INREALGDPGR,INCPALTTM01IXNBY,INRREPRTD"
         headers = {"Authorization": f"Token {api_key}"}
         resp = requests.get(url, headers=headers, timeout=10)
         resp.raise_for_status()
@@ -276,6 +283,9 @@ class YahooMacroData:
     inr_usd: float | None = None
     nifty_50: float | None = None
     sensex: float | None = None
+    sp_500: float | None = None
+    nasdaq_composite: float | None = None
+    dow_jones: float | None = None
     last_updated: str = ""
     cached: bool = False
 
@@ -287,7 +297,11 @@ def fetch_yahoo_macro_data() -> YahooMacroData | None:
     Returns:
         YahooMacroData or None
     """
-    cache_k = hashlib.md5(b"yahoo:macro", usedforsecurity=False).hexdigest()
+    from ..shared.market import is_us
+
+    cache_k = hashlib.md5(
+        f"yahoo:macro:{'us' if is_us() else 'in'}".encode(), usedforsecurity=False
+    ).hexdigest()
     cached = _MACRO_CACHE.get(cache_k)
     if cached:
         return YahooMacroData(**cached, cached=True)
@@ -302,10 +316,23 @@ def fetch_yahoo_macro_data() -> YahooMacroData | None:
             "vix": "^VIX",  # CBOE Volatility Index
             "crude_oil_wti": "CL=F",  # WTI Crude Oil Futures
             "gold_price": "GC=F",  # Gold Futures
-            "inr_usd": "INR=X",  # USD/INR exchange rate
-            "nifty_50": "^NSEI",  # NIFTY 50 Index
-            "sensex": "^BSESN",  # SENSEX Index
         }
+        if is_us():
+            tickers.update(
+                {
+                    "sp_500": "^GSPC",
+                    "nasdaq_composite": "^IXIC",
+                    "dow_jones": "^DJI",
+                }
+            )
+        else:
+            tickers.update(
+                {
+                    "inr_usd": "INR=X",  # USD/INR exchange rate
+                    "nifty_50": "^NSEI",  # NIFTY 50 Index
+                    "sensex": "^BSESN",  # SENSEX Index
+                }
+            )
 
         result = {}
         for field_name, ticker_symbol in tickers.items():
@@ -434,7 +461,9 @@ def detect_market_regime(
             risk_on_score += 2
 
     # India-specific
-    if econdb and econdb.india_gdp_growth is not None:
+    from ..shared.market import is_us
+
+    if not is_us() and econdb and econdb.india_gdp_growth is not None:
         in_gdp = econdb.india_gdp_growth
         if in_gdp > 6.0:
             signals.append(f"India GDP strong ({in_gdp:.1f}%)")
@@ -443,7 +472,7 @@ def detect_market_regime(
             signals.append(f"India GDP weak ({in_gdp:.1f}%)")
             risk_off_score += 1
 
-    # Crude oil (negative for India importer)
+    # Crude oil (high oil = input-cost pressure on equities)
     oil = None
     if econdb and econdb.crude_oil:
         oil = econdb.crude_oil
@@ -452,10 +481,14 @@ def detect_market_regime(
 
     if oil is not None:
         if oil > 100:
-            signals.append(f"High crude oil (${oil:.0f}) — negative for India")
+            signals.append(
+                f"High crude oil (${oil:.0f}) — {'cost pressure' if is_us() else 'negative for India'}"
+            )
             risk_off_score += 1
         elif oil < 60:
-            signals.append(f"Low crude oil (${oil:.0f}) — positive for India")
+            signals.append(
+                f"Low crude oil (${oil:.0f}) — {'tailwind' if is_us() else 'positive for India'}"
+            )
             risk_on_score += 1
 
     # Determine regime

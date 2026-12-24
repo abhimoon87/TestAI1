@@ -3,6 +3,7 @@
 Tables:
     settings     one row (id=1): the settings dict as JSON
     scans        scan history — save_results appends, load_results reads latest
+                 (tagged by market: IN / US)
     scan_rows    each scan's result rows (row JSON + rank for ordering)
     kv           generic namespaced JSON cache with optional wall-clock expiry
     price_cache  OHLCV parquet payload stored as a BLOB with an expiry stamp
@@ -28,11 +29,21 @@ from pathlib import Path
 
 logger = logging.getLogger(__name__)
 
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
 # Migration steps for future schema bumps: {new_version: fn(conn)}. On bump,
 # add the step here AND update the CREATE script above — fresh dbs are built
 # from the script and stamped directly; only pre-existing dbs walk this map.
-_MIGRATIONS: dict[int, Callable[[sqlite3.Connection], None]] = {}
+def _migrate_v2_add_scan_market(conn: sqlite3.Connection) -> None:
+    cols = {row[1] for row in conn.execute("PRAGMA table_info(scans)")}
+    if "market" not in cols:
+        conn.execute(
+            "ALTER TABLE scans ADD COLUMN market TEXT NOT NULL DEFAULT 'IN'"
+        )
+
+
+_MIGRATIONS: dict[int, Callable[[sqlite3.Connection], None]] = {
+    2: _migrate_v2_add_scan_market,
+}
 _DEFAULT_DB = str(Path(__file__).resolve().parent.parent / "scanner.db")
 
 _lock = threading.RLock()
@@ -111,7 +122,8 @@ def _create_schema(conn: sqlite3.Connection) -> None:
         );
         CREATE TABLE IF NOT EXISTS scans (
             id         INTEGER PRIMARY KEY AUTOINCREMENT,
-            created_at TEXT NOT NULL
+            created_at TEXT NOT NULL,
+            market     TEXT NOT NULL DEFAULT 'IN'
         );
         CREATE TABLE IF NOT EXISTS scan_rows (
             scan_id INTEGER NOT NULL REFERENCES scans(id) ON DELETE CASCADE,
@@ -321,7 +333,9 @@ def archive_put(symbol: str, df) -> int:
     if not isinstance(d.index, pd.DatetimeIndex):
         d.index = pd.to_datetime(d.index)
     if d.index.tz is not None:
-        d.index = d.index.tz_convert("Asia/Kolkata").tz_localize(None)
+        from .market import profile
+
+        d.index = d.index.tz_convert(profile().timezone).tz_localize(None)
     has_vol = "volume" in d.columns
     rows = [
         (

@@ -36,9 +36,11 @@ logger = logging.getLogger(__name__)
 from ..backend.settings_store import (  # noqa: F401 — re-exported for tests
     DEFAULT_SETTINGS,
     STRATEGY_LABELS,
+    apply_market_switch,
     load_settings,
     save_settings,
 )
+from ..shared.market import get_market, is_us, normalize_market, profile
 from ..shared.themes import THEMES
 from ..shared.universes import UNIVERSES
 from .ui_kit import (
@@ -187,7 +189,7 @@ class ScannerApp(
                 from ..shared.universes import get_universe
 
                 _load_disk_cache()
-                get_universe("FULL MARKET (NSE+BSE ~5,900)")
+                get_universe(profile().live_universe)
             except Exception:
                 logger.info("Symbol warm-up failed", exc_info=True)
 
@@ -257,7 +259,7 @@ class ScannerApp(
         c = self.theme_colors
         self.page.bgcolor = c["main_bg"]
         self.page.padding = 0
-        self.page.title = "HMAxEMA Stock Scanner — Indian Market"
+        self.page.title = profile().title
 
         theme_mode = "dark"
         self.page.theme_mode = theme_mode
@@ -814,8 +816,97 @@ class ScannerApp(
             self._display_results(self.all_results)
         self._save_ui_prefs()
 
+    @staticmethod
+    def _universe_hint(choice: str) -> str:
+        if is_us():
+            return " — full US market" if "LIVE" in choice.upper() else ""
+        return " — full 5,900" if "FULL MARKET" in choice else ""
+
+    def _on_market_change(self, e=None):
+        """Sidebar India/US switch: persist, reset defaults, clear grid."""
+        ctrl = getattr(e, "control", None) or getattr(self, "market_toggle", None)
+        selected = getattr(ctrl, "selected", None) or []
+        if isinstance(selected, (list, tuple, set)):
+            choice = next(iter(selected), None)
+        else:
+            choice = selected
+        if not choice and e is not None:
+            choice = getattr(e, "data", None)
+        code = normalize_market(choice or get_market())
+        if code == get_market():
+            return
+        self.settings = apply_market_switch(self.settings, code)
+        try:
+            save_settings(self.settings)
+        except Exception:
+            logger.info("Saving market switch failed", exc_info=True)
+            self._toast("Failed to save market selection", "error")
+        p = profile(code)
+        if getattr(self, "market_toggle", None) is not None:
+            self.market_toggle.selected = [p.code]
+        self.page.title = p.title
+        if getattr(self, "brand_market_label", None) is not None:
+            self.brand_market_label.value = f"{p.label} Screener"
+        if getattr(self, "handle_label", None) is not None:
+            self.handle_label.value = f"@{'us' if is_us() else 'indian'}_markets"
+        dd = getattr(self, "universe_dd", None)
+        if dd is not None:
+            dd.options = [ft.dropdown.Option(u) for u in UNIVERSES.keys()]
+            dd.value = (
+                p.default_universe
+                if p.default_universe in UNIVERSES
+                else next(iter(UNIVERSES))
+            )
+            if getattr(self, "universe_count_label", None) is not None:
+                self.universe_count_label.value = (
+                    f"{len(UNIVERSES.get(dd.value, []))} stocks"
+                )
+        for attr in ("universe_count_container", "watchlist_import_container"):
+            box = getattr(self, attr, None)
+            if box is not None:
+                box.visible = False
+        inst_cb = getattr(self, "inst_filter_cb", None)
+        if inst_cb is not None:
+            inst_cb.visible = not is_us()
+            if is_us():
+                inst_cb.value = False
+        price_cb = getattr(self, "price_filter_cb", None)
+        if price_cb is not None:
+            price_cb.label = f"Hide stocks below {p.currency}100"
+            price_cb.tooltip = f"Hide rows whose last close price is under {p.currency}100"
+        if getattr(self, "market_label", None) is not None:
+            self.market_label.value = p.hero_label
+        self._last_market = None
+        for attr in ("market_box", "market_strip"):
+            box = getattr(self, attr, None)
+            if box is not None:
+                box.visible = False
+        strip = getattr(self, "market_strip", None)
+        if strip is not None:
+            strip.controls = []
+        if getattr(self, "market_loading", None) is not None:
+            self.market_loading.visible = True
+        if getattr(self, "settings_view", None) is not None:
+            self.settings_view.content = self._build_settings_view()
+        try:
+            self._load_settings_to_ui()
+        except Exception:
+            logger.info("Market UI sync failed", exc_info=True)
+        try:
+            self._clear_results()
+        except Exception:
+            logger.info("Clearing results on market switch failed", exc_info=True)
+        self._log(f"Market switched to {p.label}")
+        warm = getattr(self, "_warm_market", None)
+        if warm is not None:
+            threading.Thread(target=warm, daemon=True).start()
+        try:
+            self.page.update()
+        except Exception:
+            logger.info("Market switch update failed", exc_info=True)
+
     def _on_universe_change(self, _e):
-        choice = self.universe_dd.value or "NIFTY 50"
+        choice = self.universe_dd.value or profile().default_universe
         try:
             base = len(UNIVERSES.get(choice, []))
         except Exception:
@@ -834,8 +925,7 @@ class ScannerApp(
         label = f"{base} stocks"
         if base > 1000:
             label += " (~5-10 min)"
-        if "FULL MARKET" in choice:
-            label += " — full 5,900"
+        label += self._universe_hint(choice)
         self.universe_count_label.value = label + " ..."
         is_watchlist = "WATCHLIST" in choice.upper()
         self.universe_count_container.visible = is_watchlist
@@ -852,8 +942,7 @@ class ScannerApp(
                     lbl = f"{cnt} stocks"
                     if cnt > 1000:
                         lbl += " (~5-10 min)"
-                    if "FULL MARKET" in choice:
-                        lbl += " — full 5,900"
+                    lbl += self._universe_hint(choice)
                     self._safe_update(
                         lambda l=lbl: setattr(self.universe_count_label, "value", l)
                     )
@@ -937,10 +1026,13 @@ class ScannerApp(
             min_score = 50.0
         self.threshold_slider.value = min_score
         self.threshold_label.value = f"{int(min_score)}+"
-        saved_universe = self.settings.get("universe", "NIFTY 50")
+        default_universe = profile().default_universe
+        saved_universe = self.settings.get("universe", default_universe)
         self.universe_dd.value = (
-            saved_universe if saved_universe in UNIVERSES else "NIFTY 50"
+            saved_universe if saved_universe in UNIVERSES else default_universe
         )
+        if getattr(self, "market_toggle", None) is not None:
+            self.market_toggle.selected = [get_market()]
         period_map = {"6mo": "6 Months", "1y": "1 Year", "2y": "2 Years"}
         self.period_dd.value = period_map.get(
             self.settings.get("data_period", "1y"), "1 Year"
@@ -977,7 +1069,7 @@ class ScannerApp(
         rev = {v: k for k, v in STRATEGY_LABELS.items()}
         s["strategy"] = rev.get(strat_label, "daily_screener")
         # universe dropdown
-        s["universe"] = self.universe_dd.value or "NIFTY 50"
+        s["universe"] = self.universe_dd.value or profile().default_universe
         return s
 
     def _safe_update(self, fn: Callable[[], None]) -> None:
@@ -1244,12 +1336,15 @@ class ScannerApp(
         except Exception:
             logger.info("Saving settings before backtest failed", exc_info=True)
 
+        p = profile()
+
         def _bg():
             kind, msg = "error", "Backtest failed"
             try:
                 self._engine_log(
                     f"Backtest started "
-                    f"({STRATEGY_LABELS.get(strategy, strategy)}, nifty50) …"
+                    f"({STRATEGY_LABELS.get(strategy, strategy)}, "
+                    f"{p.default_backtest_universe}) …"
                 )
                 os.makedirs(REPORTS_DIR, exist_ok=True)
                 # Existence must mean *this* run's report: 0-trade runs write none.
@@ -1257,11 +1352,12 @@ class ScannerApp(
                     os.remove(html_path)
                 except OSError:
                     pass
-                # Unbuffered UTF-8 so streamed lines arrive promptly and ₹ survives.
+                # Unbuffered UTF-8 so streamed lines arrive promptly and currency survives.
                 env = {
                     **os.environ,
                     "PYTHONIOENCODING": "utf-8",
                     "PYTHONUNBUFFERED": "1",
+                    "SCANNER_MARKET": p.code,
                 }
                 if strategy == "weekly_v4_swing":
                     # v1 only simulates the daily screener; V4 lives in v2.

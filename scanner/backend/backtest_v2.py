@@ -59,7 +59,8 @@ import pandas as pd
 from ..api.data_fetcher import fetch_batch_yfinance, fetch_index_data
 from ..shared import db
 from ..shared.indicators import atr as atr_fn
-from ..shared.universes import get_universe
+from ..shared.market import is_us, profile
+from ..shared.universes import ALL_STATIC, get_universe
 from .backtest import BacktestEngine
 from .backtest_indicators import precompute_nifty, precompute_stock
 from .backtest_models import TradeResult, get_sector
@@ -124,7 +125,7 @@ _GATE_ORDER = (
 _GATE_LABELS = {
     "week_ended": "weekly close",
     "n_window": "confirm window",
-    "regime": "NIFTY regime",
+    "regime": "index regime",
     "ma_ok": "weekly MAs",
     "green": "green week",
     "level": "break signal high",
@@ -225,19 +226,20 @@ class V2Engine(BacktestEngine):
 
         # Index for relative-strength scoring — same archive pattern.
         idx_raw = None
-        rng = db.archive_range("^NSEI")
+        hero = profile().hero_symbol
+        rng = db.archive_range(hero)
         if rng and rng[0] <= start and rng[1] >= fresh_max:
-            idx_raw = db.archive_get("^NSEI", start=start)
+            idx_raw = db.archive_get(hero, start=start)
         else:
-            idx_raw = fetch_index_data("^NSEI", period=fetch_period)
+            idx_raw = fetch_index_data(hero, period=fetch_period)
             if idx_raw is not None and not idx_raw.empty:
                 try:
-                    db.archive_put("^NSEI", idx_raw)
+                    db.archive_put(hero, idx_raw)
                 except Exception:
-                    logger.info("archive_put failed for ^NSEI", exc_info=True)
+                    logger.info("archive_put failed for %s", hero, exc_info=True)
                 idx_raw = idx_raw.loc[idx_raw.index >= start]
         if idx_raw is None or idx_raw.empty:
-            logger.info("  WARNING: no NIFTY index data — RS scoring degraded")
+            logger.info("  WARNING: no %s index data — RS scoring degraded", profile().hero_label)
             self.nifty_df = None
         else:
             self.nifty_df = precompute_nifty(idx_raw)
@@ -770,7 +772,9 @@ class V2Engine(BacktestEngine):
                 state, note = "ARMED", f"cross bar n={n}/{confirm}"
                 missing = [k for k in _GATE_ORDER if not g[k]]
             elif not g["regime"]:
-                state, note = "ARMED", "NIFTY regime off"
+                state, note = "ARMED", (
+                    "S&P 500 regime off" if is_us() else "NIFTY regime off"
+                )
                 missing = [k for k in _GATE_ORDER if not g[k]]
             else:
                 state = "ARMED"
@@ -1125,9 +1129,9 @@ def main():
     parser.add_argument(
         "--universe",
         type=str,
-        default="nifty50",
-        choices=["nifty50", "nifty500", "midcap100", "fno", "all"],
-        help="Stock universe (default: nifty50; nifty500 = live CNX500 list)",
+        default=None,
+        choices=["nifty50", "nifty500", "midcap100", "fno", "sp500", "nasdaq100", "dow30", "all"],
+        help="Stock universe (default: market benchmark universe)",
     )
     parser.add_argument(
         "--exit-mode",
@@ -1269,14 +1273,15 @@ def main():
         tickers = args.tickers
         settings["universe_label"] = f"Custom ({len(tickers)} tickers)"
     else:
-        universe_name = {
-            "nifty50": "NIFTY 50",
-            "nifty500": "NIFTY 500",
-            "midcap100": "NIFTY MIDCAP 100",
-            "fno": "FnO STOCKS",
-            "all": "ALL (Combined)",
-        }[args.universe]
-        tickers = get_universe(universe_name)
+        prof = profile()
+        universe_key = args.universe or prof.default_backtest_universe
+        if universe_key not in prof.backtest_universes:
+            parser.error(f"universe '{universe_key}' is not valid for the {prof.code} market")
+        universe_name = prof.backtest_universes[universe_key]
+        if universe_key == "all" and prof.code == "US":
+            tickers = ALL_STATIC
+        else:
+            tickers = get_universe(universe_name)
         settings["universe_label"] = universe_name
 
     period = f"{int(args.years)}y"

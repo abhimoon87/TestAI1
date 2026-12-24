@@ -23,6 +23,7 @@ logger = logging.getLogger(__name__)
 from ..shared.constants import RESULT_COLS
 from ..shared.constants import score_of as _score_of
 from ..shared.detail_specs import ma_chip, spark_move
+from ..shared.market import format_price, is_us, profile
 from .ui_kit import (
     ANIM_FAST,
     ANIM_NORMAL,
@@ -92,7 +93,7 @@ def _row_specs(r, rank, c, threshold):
         (f"{total:.0f}", score_color(total, c)),
         (rating, rating_color(rating, c)),
         (entry_text, entry_color),
-        (f"₹{r.get('close', 0) or 0:.0f}", c["text"]),
+        (format_price(r.get("close", 0) or 0), c["text"]),
         (None, None),  # MA cell — caller patches via _ma_text/_ma_color
         ("Above" if above else "Below", c["green"] if above else c["red"]),
         (
@@ -393,10 +394,10 @@ class ResultsViewMixin:
             thr = self._score_threshold()
             if thr > 0:
                 filter_parts.append(f"score ≥ {thr:.0f}")
-            if self._checkbox_on("inst_filter_cb"):
+            if not is_us() and self._checkbox_on("inst_filter_cb"):
                 filter_parts.append("FII/DII data")
             if self._checkbox_on("price_filter_cb"):
-                filter_parts.append("close < ₹100")
+                filter_parts.append(f"close < {profile().currency}100")
             if self._checkbox_on("fund_filter_cb"):
                 filter_parts.append("fund 0")
             # Shown count sits before the filter list so a narrow window clips
@@ -1287,7 +1288,7 @@ class ResultsViewMixin:
         try:
             close = row.get("close")
             if close is not None:
-                chips.append((f"₹{float(close):,.0f}", c["text"]))
+                chips.append((format_price(close), c["text"]))
         except (TypeError, ValueError):
             logger.debug("Failed to parse close price for news stats", exc_info=True)
         try:

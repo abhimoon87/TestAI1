@@ -48,7 +48,7 @@ class ForexData:
 
 def fetch_forex_data(
     base: str = "USD",
-    target: str = "INR",
+    target: str | None = None,
     days: int = 7,
 ) -> ForexData | None:
     """
@@ -56,12 +56,16 @@ def fetch_forex_data(
 
     Args:
         base: Base currency (default: USD)
-        target: Target currency (default: INR)
+        target: Target currency (default: INR in India, EUR in US)
         days: Lookback days for historical rates
 
     Returns:
         ForexData or None
     """
+    if target is None:
+        from ..shared.market import is_us
+
+        target = "EUR" if is_us() else "INR"
     cache_k = hashlib.md5(
         f"forex:{base}:{target}:{days}".encode(), usedforsecurity=False
     ).hexdigest()
@@ -379,7 +383,9 @@ def fetch_wallstreetbets_sentiment(ticker: str) -> WallstreetBetsSentiment | Non
 
     try:
         # Use Reddit's public JSON API for wallstreetbets
-        symbol = ticker.replace(".NS", "").replace(".BO", "")
+        from ..shared.market import is_us
+
+        symbol = ticker if is_us() else ticker.replace(".NS", "").replace(".BO", "")
         url = "https://www.reddit.com/r/wallstreetbets/search.json"
         headers = {
             "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
@@ -494,8 +500,14 @@ def fetch_noozra_news(
         # Use Google News RSS feed (free, no key)
         import xml.etree.ElementTree as ET
 
-        search_query = query or "Indian stock market"
-        url = f"https://news.google.com/rss/search?q={search_query}+when:7d&hl=en-IN&gl=IN&ceid=IN:en"
+        from ..shared.market import is_us
+
+        if is_us():
+            search_query = query or "US stock market"
+            url = f"https://news.google.com/rss/search?q={search_query}+when:7d&hl=en-US&gl=US&ceid=US:en"
+        else:
+            search_query = query or "Indian stock market"
+            url = f"https://news.google.com/rss/search?q={search_query}+when:7d&hl=en-IN&gl=IN&ceid=IN:en"
 
         resp = requests.get(
             url,

@@ -175,7 +175,9 @@ def to_weekly(df: pd.DataFrame) -> pd.DataFrame | None:
     d = df.copy()
     if d.index.tz is not None:
         try:
-            d.index = d.index.tz_convert("Asia/Kolkata").tz_localize(None)
+            from ..shared.market import profile
+
+            d.index = d.index.tz_convert(profile().timezone).tz_localize(None)
         except Exception:
             logger.info(
                 "Timezone conversion failed, falling back to localize", exc_info=True
@@ -963,17 +965,20 @@ def _score_institutional(settings: dict | None) -> float:
         except (TypeError, ValueError):
             return False
 
+    from ..shared.market import is_us
+
     s = 0.0
-    fii = settings.get("_fii_is_buying")
-    dii = settings.get("_dii_is_buying")
-    if fii:
-        s += 1.0
-    if dii:
-        s += 0.5
-    if fii is False and dii is False:
-        s -= 1.0
-    if _gte("_delivery_pct", 55):
-        s += 0.5
+    if not is_us():
+        fii = settings.get("_fii_is_buying")
+        dii = settings.get("_dii_is_buying")
+        if fii:
+            s += 1.0
+        if dii:
+            s += 0.5
+        if fii is False and dii is False:
+            s -= 1.0
+        if _gte("_delivery_pct", 55):
+            s += 0.5
     if _gte("_sentiment_score", 0.3):
         s += 0.5
     if _gte("_insider_score", 0.3):
@@ -1317,7 +1322,9 @@ def compute_scores(
         except (KeyError, TypeError, IndexError, ValueError):
             regime_ok = True  # fail-open: unusable index frame
     if not regime_ok:
-        entry_missing.append("NIFTY regime")
+        from ..shared.market import is_us
+
+        entry_missing.append("index regime" if is_us() else "NIFTY regime")
     if total < min_score:
         entry_missing.append("score")
     if min_adx_entry > 0 and (np.isnan(curr["adx"]) or curr["adx"] < min_adx_entry):

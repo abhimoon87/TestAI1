@@ -17,6 +17,7 @@ import flet as ft
 from flet.controls.alignment import Alignment
 
 from ..shared.constants import score_of as _score_of
+from ..shared.market import format_price, get_market, is_us, profile
 from ..shared.universes import UNIVERSES
 from .ui_kit import (
     ANIM_FAST,
@@ -251,13 +252,28 @@ class LayoutViewMixin:
                 "FilePicker service registration failed (headless?)", exc_info=True
             )
 
+        p = profile()
+        self.brand_market_label = ft.Text(
+            f"{p.label} Screener", size=11, color=c["text_dim"]
+        )
+        self.market_toggle = ft.SegmentedButton(
+            segments=[
+                ft.Segment(value="IN", label=ft.Text("India")),
+                ft.Segment(value="US", label=ft.Text("US")),
+            ],
+            selected=[get_market()],
+            allow_empty_selection=False,
+            on_change=self._on_market_change,
+        )
         self.universe_dd = self._styled_dropdown(
             list(UNIVERSES.keys()),
-            "NIFTY 50",
+            p.default_universe,
             on_select=self._on_universe_change,
         )
         self.universe_count_label = ft.Text(
-            f"{len(UNIVERSES['NIFTY 50'])} stocks", size=10, color=c["text_dim"]
+            f"{len(UNIVERSES[p.default_universe])} stocks",
+            size=10,
+            color=c["text_dim"],
         )
 
         self.timeframe_dd = self._styled_dropdown(
@@ -402,15 +418,15 @@ class LayoutViewMixin:
                                 weight=ft.FontWeight.BOLD,
                                 color=c["text"],
                             ),
-                            ft.Text(
-                                "Indian Market Screener", size=11, color=c["text_dim"]
-                            ),
+                            self.brand_market_label,
                         ],
                         spacing=2,
                     ),
                     padding=_padding_only(left=16, top=16, bottom=6),
                 ),
                 ft.Divider(height=1, color=c["border"]),
+                section("Market"),
+                field(self.market_toggle),
                 section("Stock Universe"),
                 field(self.universe_dd),
                 self.universe_count_container,
@@ -663,7 +679,7 @@ class LayoutViewMixin:
         # Live market readout (NIFTY level / day change) — hidden until data
         # arrives from the provider chain (see _render_market/_warm_market).
         self.market_label = ft.Text(
-            "NIFTY 50",
+            profile().hero_label,
             size=9,
             weight=ft.FontWeight.BOLD,
             color=ft.Colors.with_opacity(0.65, c["hero_sub"]),
@@ -803,9 +819,11 @@ class LayoutViewMixin:
         self.scan_inline_label = ft.Text(
             "", size=11, weight=ft.FontWeight.BOLD, color=c["green"], visible=False
         )
+        cur = profile().currency
         self.inst_filter_cb = ft.Checkbox(
             label="Show stocks with FII/DII data",
             value=False,
+            visible=not is_us(),
             label_style=ft.TextStyle(size=11, color=c["text_dim"]),
             active_color=c["green"],
             check_color=c["on_accent"],
@@ -813,12 +831,12 @@ class LayoutViewMixin:
             on_change=self._on_filter_toggled,
         )
         self.price_filter_cb = ft.Checkbox(
-            label="Hide stocks below ₹100",
+            label=f"Hide stocks below {cur}100",
             value=False,
             label_style=ft.TextStyle(size=11, color=c["text_dim"]),
             active_color=c["green"],
             check_color=c["on_accent"],
-            tooltip="Hide rows whose last close price is under ₹100",
+            tooltip=f"Hide rows whose last close price is under {cur}100",
             on_change=self._on_filter_toggled,
         )
         self.fund_filter_cb = ft.Checkbox(
@@ -1086,7 +1104,8 @@ class LayoutViewMixin:
                             width=6,
                             height=6,
                             border_radius=3,
-                            gradient=grad_v(                                [color, ft.Colors.with_opacity(0.35, color)]
+                            gradient=grad_v(
+                                [color, ft.Colors.with_opacity(0.35, color)]
                             ),
                         ),
                         micro_label(label, c["text_faint"]),
@@ -1148,6 +1167,11 @@ class LayoutViewMixin:
         )
 
         self.status_label = ft.Text("Status: Ready", size=10, color=c["text_dim"])
+        self.handle_label = ft.Text(
+            f"@{'us' if is_us() else 'indian'}_markets",
+            size=10,
+            color=c["text_dim"],
+        )
 
         self.topicks_column = ft.Column(spacing=0)
         self._render_topicks([])
@@ -1187,9 +1211,7 @@ class LayoutViewMixin:
                                         weight=ft.FontWeight.BOLD,
                                         color=c["text"],
                                     ),
-                                    ft.Text(
-                                        "@indian_markets", size=10, color=c["text_dim"]
-                                    ),
+                                    self.handle_label,
                                 ],
                                 spacing=2,
                             ),
@@ -1321,7 +1343,7 @@ class LayoutViewMixin:
                                     color=c["text"],
                                 ),
                                 ft.Text(
-                                    f"₹{r.get('close', 0) or 0:,.0f}  ·  {r.get('trend_dir', '')}",
+                                    f"{format_price(r.get('close', 0))}  ·  {r.get('trend_dir', '')}",
                                     size=9,
                                     color=c["text_dim"],
                                 ),
@@ -1401,10 +1423,11 @@ class LayoutViewMixin:
         return box.get("v")
 
     def _market_snapshot(self) -> dict | None:
-        """NIFTY quote + secondary-index quotes (worker thread only)."""
-        info = self._quote_from_df(self._fetch_index_bounded("^NSEI"))
+        """Active-market hero index quote + secondary-index quotes."""
+        p = profile()
+        info = self._quote_from_df(self._fetch_index_bounded(p.hero_symbol))
         quotes = []
-        for symbol, label in self._EXTRA_INDICES:
+        for symbol, label in p.extra_indices:
             q = self._quote_from_df(self._fetch_index_bounded(symbol))
             if q is not None:
                 quotes.append({"label": label, **q})
@@ -1462,6 +1485,7 @@ class LayoutViewMixin:
             self._dismiss_market_loading()
             return
         c = self.theme_colors
+        self.market_label.value = profile().hero_label
         up = info["change"] >= 0
         self.market_value.value = f"{info['level']:,.1f}"
         self.market_change.value = (

@@ -133,14 +133,13 @@ def fetch_reddit_sentiment(
     Returns:
         RedditSentiment or None
     """
+    from ..shared.market import is_us
+
     if subreddits is None:
-        subreddits = [
-            "IndianStreetBets",
-            "stocks",
-        ]
+        subreddits = ["wallstreetbets", "stocks"] if is_us() else ["IndianStreetBets", "stocks"]
 
     # Strip suffixes for Reddit search
-    symbol = ticker.replace(".NS", "").replace(".BO", "")
+    symbol = ticker if is_us() else ticker.replace(".NS", "").replace(".BO", "")
 
     cache_k = hashlib.md5(
         f"reddit:{symbol}".encode(), usedforsecurity=False
@@ -365,7 +364,9 @@ def fetch_twitter_sentiment(
     Returns:
         TwitterSentiment or None when no source produced data
     """
-    symbol = ticker.replace(".NS", "").replace(".BO", "")
+    from ..shared.market import is_us
+
+    symbol = ticker if is_us() else ticker.replace(".NS", "").replace(".BO", "")
     cache_k = hashlib.md5(
         f"twitter:{symbol}".encode(), usedforsecurity=False
     ).hexdigest()

@@ -1,5 +1,5 @@
 """
-Settings persistence for the HMAxEMA Scanner GUI.
+Settings persistence for the HMAxEMA Scanner GUI (India + US).
 
 Settings and scan history live in the shared sqlite store (see
 shared/db.py). The original settings.json / last_results.json files are
@@ -76,6 +76,7 @@ class ScannerSettings(TypedDict, total=False):
     # Provider toggles
     use_market_sentiment: bool
     use_social_sentiment: bool
+    market: str
     use_indian_market: bool
     use_indian_fundamentals: bool
     use_insider_data: bool
@@ -149,6 +150,8 @@ DEFAULT_SETTINGS: ScannerSettings = {
     "stale_member_max_age_days": 45.0,
     # UI
     "reduce_motion": False,
+    # Active market: "IN" (default) or "US"
+    "market": "IN",
     # Provider toggles
     "use_market_sentiment": True,
     "use_social_sentiment": True,
@@ -186,6 +189,8 @@ API_KEY_NAMES = (
     "ALPHA_VANTAGE_API_KEY",
     "TWELVE_DATA_API_KEY",
     "EODHD_API_KEY",
+    "SEC_EDGAR_EMAIL",
+    "SEC_EDGAR_USER_AGENT",
     "MARKETAUX_API_KEY",
     "NEWS_API_KEY",
     "GNEWS_API_KEY",
@@ -302,6 +307,7 @@ def _sanitize_settings(saved: dict) -> dict:
             elif isinstance(default, str):
                 sval = str(val)
                 enums = {
+                    "market": ("IN", "US"),
                     "entry_mode": ("classic", "high_probability", "custom"),
                     "strategy": STRATEGY_KEYS,
                     "fast_ma_type": ("HMA", "EMA", "SMA", "KAMA", "VWMA"),
@@ -352,6 +358,37 @@ def load_settings() -> ScannerSettings:
         settings.update(_sanitize_settings(saved))
     elif saved is not None:
         logger.warning("Settings are not a JSON object; using defaults")
+    _sync_market_defaults(settings)
+    from ..shared.market import set_market
+
+    set_market(settings.get("market", "IN"))
+    return settings
+
+
+def _sync_market_defaults(settings: dict) -> None:
+    """Keep market-dependent index/universe consistent with the active market."""
+    from ..shared.market import profile
+    from ..shared.universes import UNIVERSES
+
+    p = profile(settings.get("market", "IN"))
+    if settings.get("index_symbol") in ("NSEI", "^NSEI", "GSPC", "^GSPC"):
+        if settings["index_symbol"] not in (p.default_index_symbol, f"^{p.default_index_symbol}"):
+            settings["index_symbol"] = p.default_index_symbol
+    uni = settings.get("universe")
+    if not uni or uni not in UNIVERSES:
+        settings["universe"] = p.default_universe
+
+
+def apply_market_switch(settings: dict, market: str) -> dict:
+    """Switch the active market, resetting its index/universe defaults."""
+    from ..shared.market import normalize_market, profile, set_market
+
+    code = normalize_market(market)
+    p = profile(code)
+    settings["market"] = code
+    settings["index_symbol"] = p.default_index_symbol
+    settings["universe"] = p.default_universe
+    set_market(code)
     return settings
 
 
@@ -366,6 +403,9 @@ def _write_settings(settings) -> None:
 
 def save_settings(settings: ScannerSettings):
     """Save settings to the db (single row)."""
+    from ..shared.market import set_market
+
+    set_market(settings.get("market", "IN"))
     try:
         _write_settings(settings)
     except Exception as e:
@@ -388,10 +428,16 @@ SCAN_HISTORY_LIMIT = 100
 def save_results(rows: list[dict]):
     """Append this scan to history and export last_results.json (compat)."""
     try:
+        from ..shared.market import get_market
+
         created = datetime.now().isoformat(timespec="seconds")
+        market = get_market()
         conn = db.get_conn()
         with db.transaction(conn):
-            cur = conn.execute("INSERT INTO scans (created_at) VALUES (?)", (created,))
+            cur = conn.execute(
+                "INSERT INTO scans (created_at, market) VALUES (?, ?)",
+                (created, market),
+            )
             scan_id = cur.lastrowid
             conn.executemany(
                 "INSERT INTO scan_rows (scan_id, rank, row) VALUES (?, ?, ?)",
@@ -428,20 +474,26 @@ def save_results(rows: list[dict]):
         raise
 
 
-def list_scans(limit: int = SCAN_HISTORY_LIMIT) -> list[dict]:
-    """Newest-first scan history entries: ``id``, ``created_at``, ``rows``.
+def list_scans(
+    limit: int = SCAN_HISTORY_LIMIT, market: str | None = None
+) -> list[dict]:
+    """Newest-first scan history entries for the active market.
 
     Scans without rows are skipped: "Clear results" and scans that matched
     nothing store one, and they would only be dead ends in the picker.
     """
+    from ..shared.market import get_market, normalize_market
+
+    m = normalize_market(market if market is not None else get_market())
     try:
         conn = db.get_conn()
         rows = conn.execute(
-            "SELECT s.id, s.created_at, COUNT(sr.rank) AS rows"
+            "SELECT s.id, s.created_at, s.market, COUNT(sr.rank) AS rows"
             " FROM scans s LEFT JOIN scan_rows sr ON sr.scan_id = s.id"
+            " WHERE COALESCE(s.market, 'IN') = ?"
             " GROUP BY s.id HAVING COUNT(sr.rank) > 0"
             " ORDER BY s.id DESC LIMIT ?",
-            (limit,),
+            (m, limit),
         ).fetchall()
         return [dict(r) for r in rows]
     except Exception as e:
@@ -449,17 +501,22 @@ def list_scans(limit: int = SCAN_HISTORY_LIMIT) -> list[dict]:
         return []
 
 
-def load_results(scan_id: int | None = None) -> list[dict]:
-    """Result rows of ``scan_id``; without one, the latest scan.
+def load_results(scan_id: int | None = None, market: str | None = None) -> list[dict]:
+    """Result rows of ``scan_id``; without one, the latest scan for the market.
 
     An explicit id returns [] when unknown or empty — the legacy
-    last_results.json import only fills a totally empty history.
+    last_results.json import only fills a totally empty IN history.
     """
+    from ..shared.market import get_market, normalize_market
+
+    m = normalize_market(market if market is not None else get_market())
     try:
         conn = db.get_conn()
         if scan_id is None:
             last = conn.execute(
-                "SELECT id FROM scans ORDER BY id DESC LIMIT 1"
+                "SELECT id FROM scans WHERE COALESCE(market, 'IN') = ?"
+                " ORDER BY id DESC LIMIT 1",
+                (m,),
             ).fetchone()
             if last:
                 scan_id = last["id"]
@@ -474,7 +531,7 @@ def load_results(scan_id: int | None = None) -> list[dict]:
     except Exception as e:
         logger.warning("Failed to load results: %s", e)
         return []
-    if os.path.exists(RESULTS_FILE):
+    if m == "IN" and os.path.exists(RESULTS_FILE):
         try:
             with open(RESULTS_FILE, encoding="utf-8") as f:
                 saved = json.load(f)

@@ -44,6 +44,10 @@ UNIVERSE_SIZES = {
     "NSE ALL": 2567,
     "BSE ALL": 4500,
     "FULL MARKET": 5900,
+    "S&P 500": 503,
+    "NASDAQ 100": 101,
+    "DOW 30": 30,
+    "ALL US": 5300,
 }
 UNIVERSE_DEFAULT_SIZE = 50
 

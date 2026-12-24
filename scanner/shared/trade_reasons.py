@@ -9,6 +9,8 @@ from __future__ import annotations
 
 import numpy as np
 
+from .market import format_price
+
 
 def _num(val, default: float = 0.0) -> float:
     """Coerce to float, tolerating None/str/NaN."""
@@ -83,7 +85,7 @@ def build_trade_reasons(row: dict, max_reasons: int = 8) -> list[str]:
         except (TypeError, ValueError):
             poc_n = None
         if poc_n:
-            reasons.append(f"Above Volume Profile POC at ₹{poc_n:,.0f}")
+            reasons.append(f"Above Volume Profile POC at {format_price(poc_n)}")
 
     if row.get("close_above_both_ma"):
         reasons.append("Price above both fast & slow MAs")

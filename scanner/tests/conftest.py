@@ -26,6 +26,16 @@ def _isolate_db(tmp_path):
 
 
 @pytest.fixture(autouse=True)
+def _reset_market():
+    """Every test starts in the default Indian market, regardless of order."""
+    from scanner.shared.market import reset_market, set_market
+
+    set_market("IN")
+    yield
+    reset_market()
+
+
+@pytest.fixture(autouse=True)
 def _isolate_api_keys(tmp_path, monkeypatch):
     """Keep local api_config.json / env keys out of the offline unit suite."""
     from scanner.api import data_providers
@@ -34,6 +44,10 @@ def _isolate_api_keys(tmp_path, monkeypatch):
         "TWELVE_DATA_API_KEY",
         "EODHD_API_KEY",
         "ALPHA_VANTAGE_API_KEY",
+        "FINNHUB_API_KEY",
+        "MARKETAUX_API_KEY",
+        "SEC_EDGAR_EMAIL",
+        "SEC_EDGAR_USER_AGENT",
     ):
         monkeypatch.delenv(key, raising=False)
     monkeypatch.setattr(

@@ -16,6 +16,7 @@ from datetime import datetime
 from pathlib import Path
 
 from ..shared.constants import REPORTS_DIR, score_of
+from ..shared.market import is_us, profile
 
 logger = logging.getLogger(__name__)
 
@@ -42,18 +43,19 @@ class ExportViewMixin:
             if getattr(self, "all_results", None)
             else list(self.results)
         )
-        universe_name = self.universe_dd.value or "NIFTY 50"
+        universe_name = self.universe_dd.value or profile().default_universe
         safe_title = "HMAxEMA Scanner"
         filters = {
             "search": self.filter_text or "",
             "rating": self._rating_filter(),
             "score": self._score_threshold(),
-            "fii_dii": self._checkbox_on("inst_filter_cb"),
             "price100": self._checkbox_on("price_filter_cb"),
             "fund0": self._checkbox_on("fund_filter_cb"),
             "scanned": len(all_src),
             "above": sum(1 for r in all_src if score_of(r) >= threshold),
         }
+        if not is_us():
+            filters["fii_dii"] = self._checkbox_on("inst_filter_cb")
 
         def _bg():
             try:

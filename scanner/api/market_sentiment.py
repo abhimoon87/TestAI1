@@ -16,6 +16,13 @@ from .yahoo_symbol import yf_quote_variants
 
 logger = logging.getLogger(__name__)
 
+
+def _clean_symbol(ticker: str) -> str:
+    """Bare symbol for US APIs; Indian .NS/.BO suffixes are stripped."""
+    from ..shared.market import is_us
+
+    return ticker if is_us() else ticker.replace(".NS", "").replace(".BO", "")
+
 # ── Sentiment Word Lists ────────────────────────────────────────────────────
 
 POSITIVE_WORDS = {
@@ -214,8 +221,7 @@ def fetch_marketaux_sentiment(
     if cached:
         return MarketAuxSentiment(**cached, cached=True)
 
-    # Strip .NS/.BO suffix for MarketAux
-    symbol = ticker.replace(".NS", "").replace(".BO", "")
+    symbol = _clean_symbol(ticker)
 
     try:
         from datetime import datetime, timedelta
@@ -338,7 +344,7 @@ def fetch_newsapi_sentiment(
     if cached:
         return NewsAPISentiment(**cached, cached=True)
 
-    symbol = ticker.replace(".NS", "").replace(".BO", "")
+    symbol = _clean_symbol(ticker)
 
     try:
         from datetime import datetime, timedelta
@@ -444,7 +450,7 @@ def fetch_gnews_sentiment(
     if cached:
         return GNewsSentiment(**cached, cached=True)
 
-    symbol = ticker.replace(".NS", "").replace(".BO", "")
+    symbol = _clean_symbol(ticker)
 
     try:
         from datetime import datetime, timedelta

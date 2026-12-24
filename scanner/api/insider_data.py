@@ -14,6 +14,13 @@ from ..shared.cache import TTLCache
 
 logger = logging.getLogger(__name__)
 
+
+def _clean_symbol(ticker: str) -> str:
+    """Bare symbol for US APIs; Indian .NS/.BO suffixes are stripped."""
+    from ..shared.market import is_us
+
+    return ticker if is_us() else ticker.replace(".NS", "").replace(".BO", "")
+
 # ── Cache ───────────────────────────────────────────────────────────────────
 
 _INSIDER_CACHE: TTLCache[dict] = TTLCache(ttl=6 * 3600, namespace="insider_data")
@@ -79,7 +86,7 @@ def fetch_aletheia_insider(
     if cached:
         return AletheiaInsider(**cached, cached=True)
 
-    symbol = ticker.replace(".NS", "").replace(".BO", "")
+    symbol = _clean_symbol(ticker)
 
     try:
         url = f"https://api.aletheia.com/v1/insider-trading/{symbol}"
@@ -232,7 +239,7 @@ def fetch_congress_invests(
     if cached:
         return CongressInvestsData(**cached, cached=True)
 
-    symbol = ticker.replace(".NS", "").replace(".BO", "")
+    symbol = _clean_symbol(ticker)
 
     try:
         url = "https://api.congressinvests.com/v1/trades"
@@ -349,7 +356,7 @@ def fetch_sec_edgar(
 ) -> SECEdgData | None:
     """
     Fetch SEC EDGAR data (free, no API key).
-    Only works for US-listed Indian companies (e.g., INFY, WIT, HDB).
+    Works for SEC-registered US-listed companies (e.g., AAPL, MSFT).
 
     Args:
         ticker: Stock ticker
@@ -365,8 +372,7 @@ def fetch_sec_edgar(
     if cached:
         return SECEdgData(**cached, cached=True)
 
-    # Strip Indian suffixes
-    symbol = ticker.replace(".NS", "").replace(".BO", "")
+    symbol = _clean_symbol(ticker)
 
     headers = {"User-Agent": "StockScanner/1.0 contact@example.com"}
 

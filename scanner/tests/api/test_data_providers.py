@@ -1300,3 +1300,69 @@ class TestBseScripCodeAndKeyedOhlcvFallbacks:
         dp_mod._reset_provider_rate_limits()
         assert got is None
         assert failed == ["eodhd"]
+
+    def test_symbol_not_found_returns_none_without_raising_provider_error(self):
+        """Missing symbols (404 / not-found message) return None so callers can negative-cache."""
+        dp_mod._reset_provider_rate_limits()
+
+        td_missing = MagicMock(status_code=200)
+        td_missing.json.return_value = {
+            "code": 400,
+            "message": "**symbol** not found: NOPE:BSE",
+        }
+        with (
+            patch.object(
+                dp_mod,
+                "_get_api_key",
+                side_effect=lambda k: "td_key" if k == "TWELVE_DATA_API_KEY" else "",
+            ),
+            patch("requests.get", return_value=td_missing),
+        ):
+            assert dp_mod._fetch_twelvedata("NOPE", "1y") is None
+
+        eod_404 = MagicMock(status_code=404)
+        with (
+            patch.object(
+                dp_mod,
+                "_get_api_key",
+                side_effect=lambda k: "eod_key" if k == "EODHD_API_KEY" else "",
+            ),
+            patch("requests.get", return_value=eod_404),
+        ):
+            assert dp_mod._fetch_eodhd("NOPE", "1y") is None
+
+        av_missing = MagicMock(status_code=200)
+        av_missing.json.return_value = {
+            "Error Message": "Invalid API call. Please retry or visit the documentation."
+        }
+        with (
+            patch.object(
+                dp_mod,
+                "_get_api_key",
+                side_effect=lambda k: (
+                    "av_key" if k == "ALPHA_VANTAGE_API_KEY" else ""
+                ),
+            ),
+            patch("requests.get", return_value=av_missing),
+        ):
+            assert dp_mod._fetch_alphavantage_ohlcv("NOPE", "1y") is None
+
+    def test_daily_quota_uses_longer_cooldown_than_minute_burst(self, monkeypatch):
+        """Daily quota errors (402 / AV Information) apply daily cooldown, not 60s."""
+        dp_mod._reset_provider_rate_limits()
+        now = [1000.0]
+        monkeypatch.setattr(dp_mod.time, "monotonic", lambda: now[0])
+
+        eod_402 = MagicMock(status_code=402)
+        with (
+            patch.object(dp_mod, "_get_api_key", return_value="eod_key"),
+            patch("requests.get", return_value=eod_402),
+        ):
+            assert dp_mod._fetch_eodhd("RELIANCE", "1y") is None
+
+        now[0] += dp_mod._RATE_LIMIT_COOLDOWN_SECONDS + 10
+        assert dp_mod._provider_rate_limited("eodhd")
+
+        now[0] += dp_mod._DAILY_QUOTA_COOLDOWN_SECONDS
+        assert not dp_mod._provider_rate_limited("eodhd")
+        dp_mod._reset_provider_rate_limits()
