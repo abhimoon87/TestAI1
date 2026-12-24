@@ -97,6 +97,9 @@ class ScannerSettings(TypedDict, total=False):
     index_regime_ema_len: int
     # Strategy: which selection logic the scan runs
     strategy: str  # daily_screener | weekly_v4_swing
+    # OpenBar external chart bridge (opt-in loopback HTTP API)
+    openbar_enabled: bool
+    openbar_url: str
 
 
 SCANNER_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -171,6 +174,9 @@ DEFAULT_SETTINGS: ScannerSettings = {
     "hp_volume_confirmation": True,
     # Strategy: which selection logic the scan runs
     "strategy": "daily_screener",
+    # OpenBar external chart bridge (opt-in loopback HTTP API)
+    "openbar_enabled": False,
+    "openbar_url": "http://127.0.0.1:19836",
 }
 
 # Human labels for the strategy enum (Settings page + sidebar dropdowns).
@@ -349,6 +355,14 @@ def _sanitize_settings(saved: dict) -> dict:
                 cleaned[key] = fval
             elif isinstance(default, str):
                 sval = str(val)
+                if key == "openbar_url":
+                    from ..api.openbar_client import is_loopback_url
+
+                    cleaned_url = sval.strip().rstrip("/")
+                    if not is_loopback_url(cleaned_url):
+                        raise ValueError(key)
+                    cleaned[key] = cleaned_url
+                    continue
                 enums = {
                     "market": ("IN", "US"),
                     "entry_mode": ("classic", "high_probability", "custom"),

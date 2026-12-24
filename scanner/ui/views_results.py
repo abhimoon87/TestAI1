@@ -736,27 +736,50 @@ class ResultsViewMixin:
         )
         return ft.Container(content=w, expand=True), w
 
+    def _openbar_row_button(self, ticker: str, c: dict) -> ft.IconButton:
+        """Compact candle icon button to open ``ticker`` in OpenBar."""
+        return ft.IconButton(
+            icon=ft.Icons.CANDLESTICK_CHART_ROUNDED,
+            icon_size=14,
+            icon_color=c["cyan"],
+            tooltip=f"Open {ticker} in OpenBar",
+            padding=0,
+            width=22,
+            height=22,
+            data="openbar",
+            on_click=lambda e, t=ticker: self._open_in_openbar(t),
+        )
+
     def _sync_ticker_cell(self, cell, txt, r, ticker, c):
-        """Attach the current news-sentiment badge and copy button after ticker."""
+        """Attach news-sentiment badge, OpenBar button and copy button after ticker."""
         badge = self._sentiment_badge(r, c)
         if badge is not None:
             # Only the sentiment badge opens the news frame — ticker text
             # has no handler, so it bubbles to the row → detail view.
             badge.on_click = lambda e, t=ticker: self._toggle_stock_news(t)
         copy_btn = None
+        openbar_btn = None
         if isinstance(cell.content, ft.Row):
-            copy_btn = next(
-                (k for k in cell.content.controls if isinstance(k, ft.IconButton)),
-                None,
-            )
+            for k in cell.content.controls:
+                if not isinstance(k, ft.IconButton):
+                    continue
+                if k.data == "openbar":
+                    openbar_btn = k
+                elif copy_btn is None:
+                    copy_btn = k
         if copy_btn is None:
             copy_btn = self._copy_ticker_button(ticker, c)
-        tail = [ctrl for ctrl in (badge, copy_btn) if ctrl is not None]
+        if (getattr(self, "settings", {}) or {}).get("openbar_enabled"):
+            if openbar_btn is None:
+                openbar_btn = self._openbar_row_button(ticker, c)
+        else:
+            openbar_btn = None
+        tail = [ctrl for ctrl in (badge, openbar_btn, copy_btn) if ctrl is not None]
         if tail:
             txt.expand = True
             cell.content = ft.Row(
                 controls=[txt, *tail],
-                spacing=5,
+                spacing=3,
                 vertical_alignment=ft.CrossAxisAlignment.CENTER,
             )
         else:
@@ -865,8 +888,8 @@ class ResultsViewMixin:
             margin=_margin_only(bottom=1),
         )
         row.on_hover = lambda e, base=bg: self._on_row_hover(row, base, e)
-        # Whole row → detail view (badge keeps news, copy button copies,
-        # sparkline keeps detail — Flet dispatches to the innermost
+        # Whole row → detail view (badge keeps news, buttons handle their own
+        # actions, sparkline keeps detail — Flet dispatches to the innermost
         # control with a handler).
         row.on_click = lambda e, t=ticker: self._show_stock_detail(t)
         row.tooltip = "Click for detail view"

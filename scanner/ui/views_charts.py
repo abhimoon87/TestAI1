@@ -8,6 +8,7 @@ Charts use the Aurora v3 dark theme tokens passed via the ``c`` dict.
 """
 
 import logging
+import math
 
 import flet as ft
 from flet.canvas import Canvas, Path
@@ -337,6 +338,304 @@ def build_price_chart(
             ),
         )
     return result
+
+
+# ── Full OHLCV Candlestick Chart ────────────────────────────────────
+
+
+def _safe_float(val) -> float | None:
+    try:
+        f = float(val)
+    except (TypeError, ValueError):
+        return None
+    return f if math.isfinite(f) else None
+
+
+def _ma_polyline_shapes(
+    values: list[float | None],
+    x_fn,
+    y_fn,
+    color: str,
+    width: float = 1.4,
+) -> list[Path]:
+    """Build stroke Paths for an overlay series, breaking cleanly at NaNs."""
+    shapes: list[Path] = []
+    seg: list[Path.PathElement] = []
+    for i, v in enumerate(values):
+        if v is None:
+            if len(seg) >= 2:
+                shapes.append(
+                    Path(
+                        elements=seg,
+                        paint=ft.Paint(
+                            color=color,
+                            stroke_width=width,
+                            style=ft.PaintingStyle.STROKE,
+                            stroke_cap=ft.StrokeCap.ROUND,
+                        ),
+                    )
+                )
+            seg = []
+            continue
+        x, y = x_fn(i), y_fn(v)
+        seg.append(Path.LineTo(x, y) if seg else Path.MoveTo(x, y))
+    if len(seg) >= 2:
+        shapes.append(
+            Path(
+                elements=seg,
+                paint=ft.Paint(
+                    color=color,
+                    stroke_width=width,
+                    style=ft.PaintingStyle.STROKE,
+                    stroke_cap=ft.StrokeCap.ROUND,
+                ),
+            )
+        )
+    return shapes
+
+
+def build_candlestick_chart(
+    df,
+    c: dict | None = None,
+    *,
+    fast_ma=None,
+    slow_ma=None,
+    fast_label: str = "Fast MA",
+    slow_label: str = "Slow MA",
+    poc: float | None = None,
+    width: int = 600,
+    height: int = 280,
+    price_decimals: int = 0,
+    fallback_closes: list[float] | None = None,
+) -> ft.Container:
+    """Canvas OHLCV candlestick chart with volume bars, MAs and POC line.
+
+    Falls back to ``build_price_chart`` if ``df`` is missing OHLC columns
+    (e.g. close-only Market Lens fallback frames) or has fewer than 2 rows.
+    """
+    if c is None:
+        c = {}
+
+    cols = set(df.columns) if df is not None and hasattr(df, "columns") else set()
+    has_ohlc = {"open", "high", "low", "close"}.issubset(cols)
+    rows: list[tuple[float, float, float, float, float]] = []
+    idx_labels: list[str] = []
+    fast_vals: list[float | None] = []
+    slow_vals: list[float | None] = []
+
+    if has_ohlc and len(df) >= 2:
+        has_vol = "volume" in cols
+        opens = df["open"].tolist()
+        highs = df["high"].tolist()
+        lows = df["low"].tolist()
+        closes = df["close"].tolist()
+        vols = df["volume"].tolist() if has_vol else [0.0] * len(closes)
+        f_raw = fast_ma.tolist() if fast_ma is not None and len(fast_ma) == len(df) else None
+        s_raw = slow_ma.tolist() if slow_ma is not None and len(slow_ma) == len(df) else None
+        raw_idx = list(df.index)
+        for i in range(len(closes)):
+            o = _safe_float(opens[i])
+            h = _safe_float(highs[i])
+            lo_v = _safe_float(lows[i])
+            cl = _safe_float(closes[i])
+            if o is None or h is None or lo_v is None or cl is None:
+                continue
+            v = _safe_float(vols[i])
+            rows.append((o, h, lo_v, cl, v if v is not None and v > 0 else 0.0))
+            fast_vals.append(_safe_float(f_raw[i]) if f_raw is not None else None)
+            slow_vals.append(_safe_float(s_raw[i]) if s_raw is not None else None)
+            idx_labels.append(str(raw_idx[i]))
+
+    if len(rows) < 2:
+        fb = fallback_closes
+        if not fb and "close" in cols:
+            fb = [
+                v
+                for v in (_safe_float(x) for x in df["close"].tolist())
+                if v is not None
+            ]
+        return build_price_chart(
+            closes=fb or [],
+            c=c,
+            width=width,
+            height=height,
+            title="",
+        )
+
+    pad_l = 48 if price_decimals > 0 else 44
+    pad_r, pad_t, pad_b = 10, 10, 20
+    chart_w = max(width - pad_l - pad_r, 40)
+    total_h = max(height - pad_t - pad_b, 60)
+    price_h = total_h * 0.76
+    vol_top = pad_t + price_h + total_h * 0.06
+    vol_h = total_h * 0.18
+
+    n = len(rows)
+    step = chart_w / n
+    body_w = max(1.0, min(10.0, step * 0.68))
+
+    hi = max(r[1] for r in rows)
+    lo = min(r[2] for r in rows)
+    for fv in fast_vals + slow_vals:
+        if fv is not None:
+            hi = max(hi, fv)
+            lo = min(lo, fv)
+    poc_v = _safe_float(poc)
+    span = (hi - lo) or 1.0
+    vol_max = max((r[4] for r in rows), default=0.0) or 1.0
+
+    def _x(i: int) -> float:
+        return pad_l + (i + 0.5) * step
+
+    def _y(val: float) -> float:
+        return pad_t + price_h - ((val - lo) / span) * price_h
+
+    up_c = c.get("green", "#10b981")
+    dn_c = c.get("red", "#f87171")
+    grid_c = ft.Colors.with_opacity(0.08, c.get("text_faint", "#5a7a6a"))
+    faint_c = c.get("text_faint", "#5a7a6a")
+
+    shapes: list[Path] = []
+    labels: list[ft.Text] = []
+
+    # ── Horizontal gridlines & Y-axis price labels ──────────────────
+    for i in range(5):
+        val = lo + span * i / 4
+        y = _y(val)
+        shapes.append(
+            Path(
+                elements=[Path.MoveTo(pad_l, y), Path.LineTo(pad_l + chart_w, y)],
+                paint=ft.Paint(
+                    color=grid_c, stroke_width=1.0, style=ft.PaintingStyle.STROKE
+                ),
+            )
+        )
+        labels.append(
+            ft.Text(
+                f"{val:,.{price_decimals}f}",
+                size=8,
+                color=faint_c,
+                left=2,
+                top=y - 6,
+            )
+        )
+
+    # ── Volume bars (bottom strip) ──────────────────────────────────
+    if any(r[4] > 0 for r in rows):
+        half_v = max(0.5, body_w / 2)
+        for i, (o, _h, _l, cl, vol) in enumerate(rows):
+            if vol <= 0:
+                continue
+            cx = _x(i)
+            bh = (vol / vol_max) * vol_h
+            y0 = vol_top + vol_h - bh
+            y1 = vol_top + vol_h
+            col = up_c if cl >= o else dn_c
+            shapes.append(
+                Path(
+                    elements=[
+                        Path.MoveTo(cx - half_v, y0),
+                        Path.LineTo(cx + half_v, y0),
+                        Path.LineTo(cx + half_v, y1),
+                        Path.LineTo(cx - half_v, y1),
+                        Path.Close(),
+                    ],
+                    paint=ft.Paint(
+                        color=ft.Colors.with_opacity(0.32, col),
+                        style=ft.PaintingStyle.FILL,
+                    ),
+                )
+            )
+
+    # ── Candles (wicks + bodies) ────────────────────────────────────
+    half_b = body_w / 2
+    for i, (o, h, lo_v, cl, _vol) in enumerate(rows):
+        cx = _x(i)
+        col = up_c if cl >= o else dn_c
+        shapes.append(
+            Path(
+                elements=[Path.MoveTo(cx, _y(h)), Path.LineTo(cx, _y(lo_v))],
+                paint=ft.Paint(
+                    color=col, stroke_width=1.0, style=ft.PaintingStyle.STROKE
+                ),
+            )
+        )
+        y_top = _y(max(o, cl))
+        y_bot = _y(min(o, cl))
+        if y_bot - y_top < 1.0:
+            y_bot = y_top + 1.0
+        shapes.append(
+            Path(
+                elements=[
+                    Path.MoveTo(cx - half_b, y_top),
+                    Path.LineTo(cx + half_b, y_top),
+                    Path.LineTo(cx + half_b, y_bot),
+                    Path.LineTo(cx - half_b, y_bot),
+                    Path.Close(),
+                ],
+                paint=ft.Paint(color=col, style=ft.PaintingStyle.FILL),
+            )
+        )
+
+    # ── MA overlays ─────────────────────────────────────────────────
+    if fast_vals:
+        shapes.extend(
+            _ma_polyline_shapes(fast_vals, _x, _y, c.get("blue", "#2dd4bf"))
+        )
+    if slow_vals:
+        shapes.extend(
+            _ma_polyline_shapes(slow_vals, _x, _y, c.get("orange", "#fb923c"))
+        )
+
+    # ── POC reference line ──────────────────────────────────────────
+    if poc_v is not None and lo <= poc_v <= hi:
+        py = _y(poc_v)
+        poc_c = c.get("yellow", "#facc15")
+        shapes.append(
+            Path(
+                elements=[Path.MoveTo(pad_l, py), Path.LineTo(pad_l + chart_w, py)],
+                paint=ft.Paint(
+                    color=ft.Colors.with_opacity(0.85, poc_c),
+                    stroke_width=1.1,
+                    style=ft.PaintingStyle.STROKE,
+                    stroke_dash_pattern=[4, 3],
+                ),
+            )
+        )
+        labels.append(
+            ft.Text("POC", size=8, color=poc_c, left=pad_l + chart_w - 22, top=py - 11)
+        )
+
+    # ── X-axis date ticks (start / mid / end) ───────────────────────
+    def _fmt_date(raw: str) -> str:
+        s = raw.split(" ")[0].split("T")[0]
+        return s[2:] if len(s) == 10 and s[4] == "-" else s[:10]
+
+    for i, left_pos in (
+        (0, pad_l),
+        (n // 2, pad_l + chart_w / 2 - 18),
+        (n - 1, pad_l + chart_w - 40),
+    ):
+        labels.append(
+            ft.Text(
+                _fmt_date(idx_labels[i]),
+                size=8,
+                color=faint_c,
+                left=max(pad_l, left_pos),
+                top=height - 14,
+            )
+        )
+
+    canvas = Canvas(width=width, height=height, shapes=shapes)
+    content = ft.Stack(controls=[canvas, *labels], width=width, height=height)
+    return ft.Container(
+        content=content,
+        bgcolor=c.get("card", "#152019"),
+        border_radius=RADIUS_LG,
+        border=_border_all(1, c.get("border", "#1f3328")),
+        padding=_padding_only(left=2, right=2, top=2, bottom=2),
+        shadow=depth(),
+    )
 
 
 # ── Score Breakdown Bar Chart ───────────────────────────────────────

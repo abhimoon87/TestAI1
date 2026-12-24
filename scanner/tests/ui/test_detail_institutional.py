@@ -90,6 +90,7 @@ def _open(
         app._start_institutional_load = lambda t: started.append(t)
     else:
         started = start_recorder
+    app._start_chart_load = lambda t: None
     series = promoter_series or [
         ["2026-01-01", 51.8],
         [datetime.date.today().isoformat(), 52.0],

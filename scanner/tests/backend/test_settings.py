@@ -422,4 +422,26 @@ def test_settings_ui_spec_matches_active_backend_keys():
         "hp_freshness_max_bars",
         "hp_volume_confirmation",
         "hp_counter_signal_penalty",
+        "openbar_enabled",
+        "openbar_url",
     }.issubset(keys)
+
+
+def test_openbar_settings_round_trip_and_rejects_non_loopback(tmp_path, monkeypatch):
+    """openbar_enabled/url persist; non-loopback openbar_url falls back to default."""
+    assert store_mod.DEFAULT_SETTINGS["openbar_enabled"] is False
+    assert store_mod.DEFAULT_SETTINGS["openbar_url"] == "http://127.0.0.1:19836"
+    settings_file = tmp_path / "settings.json"
+    monkeypatch.setattr(store_mod, "SETTINGS_FILE", str(settings_file))
+
+    s = store_mod.load_settings()
+    s["openbar_enabled"] = True
+    s["openbar_url"] = "http://localhost:19836/"
+    store_mod.save_settings(s)
+
+    reloaded = store_mod.load_settings()
+    assert reloaded["openbar_enabled"] is True
+    assert reloaded["openbar_url"] == "http://localhost:19836"
+
+    bad = store_mod._sanitize_settings({"openbar_url": "https://evil.example"})
+    assert "openbar_url" not in bad

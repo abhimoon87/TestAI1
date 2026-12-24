@@ -117,6 +117,9 @@ class ScannerApp(
         # Detail-panel background load: per-ticker attempt/done slots
         self._inst_attempted = set()
         self._inst_done = set()
+        self._chart_attempted = set()
+        self._chart_dfs = {}
+        self._chart_range = "6M"
         # Must stay re-entrant: _render_current_page holds this lock while
         # _visible_results (and _display_results before it) re-acquires it.
         # Downgrading to threading.Lock deadlocks the results grid.

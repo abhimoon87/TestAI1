@@ -13,13 +13,14 @@ on the row helpers in ``ResultsViewMixin`` (``_find_result_row``, …).
 
 import logging
 import threading
+from typing import ClassVar
 
 import flet as ft
 from flet.controls.alignment import Alignment
 
 from ..shared.constants import score_of as _score_of
 from ..shared.detail_specs import fmt_cr, fmt_pct, signal_specs
-from ..shared.market import is_us
+from ..shared.market import is_us, profile
 from .ui_kit import (
     FS_2XL,
     FS_BASE,
@@ -54,6 +55,7 @@ class DetailViewMixin:
             # ticker must not clobber this ticker's attempt/done state.
             self._inst_attempted.discard(ticker)
             self._inst_done.discard(ticker)
+            self._chart_attempted.discard(ticker)
         c = self.theme_colors
 
         row = self._find_result_row(ticker)
@@ -280,10 +282,240 @@ class DetailViewMixin:
             margin=_margin_only(bottom=8),
         )
 
+    # ── Full OHLCV chart & OpenBar launcher ──────────────────────────────
+
+    _CHART_RANGES = ("3M", "6M", "1Y", "All")
+    _RANGE_BARS: ClassVar[dict[str, dict[str, int | None]]] = {
+        "D": {"3M": 63, "6M": 126, "1Y": 252, "All": None},
+        "W": {"3M": 13, "6M": 26, "1Y": 52, "All": None},
+        "M": {"3M": 3, "6M": 6, "1Y": 12, "All": None},
+    }
+    _MAX_CHART_CACHE = 20
+
+    def _chart_cache_key(self, ticker: str) -> tuple[str, str, str]:
+        s = getattr(self, "settings", {}) or {}
+        period = str(s.get("data_period", "1y") or "1y")
+        tf = str(s.get("timeframe", "D") or "D")
+        return (ticker, period, tf)
+
+    def _start_chart_load(self, ticker: str) -> None:
+        """Fetch full OHLCV from cache/providers off the UI thread once per open."""
+        if ticker in self._chart_attempted:
+            return
+        self._chart_attempted.add(ticker)
+        key = self._chart_cache_key(ticker)
+        _, period, tf = key
+
+        def _run():
+            df = None
+            try:
+                from ..api.data_fetcher import resample_ohlcv
+                from ..api.data_providers import DataProvider
+
+                raw = DataProvider(use_cache=True).fetch_stock(ticker, period)
+                if raw is not None and not raw.empty:
+                    df = resample_ohlcv(raw, tf)
+            except Exception:
+                logger.info("Detail OHLCV fetch failed for %s", ticker, exc_info=True)
+            self._chart_dfs[key] = df
+            while len(self._chart_dfs) > self._MAX_CHART_CACHE:
+                oldest = next(iter(self._chart_dfs))
+                self._chart_dfs.pop(oldest, None)
+
+            def _re():
+                if getattr(self, "_detail_ticker", None) == ticker:
+                    self._show_stock_detail(ticker)
+
+            try:
+                self._safe_update(_re)
+            except Exception:
+                logger.debug("Chart re-render skipped", exc_info=True)
+
+        t = threading.Thread(target=_run, daemon=True)
+        self._chart_thread = t
+        t.start()
+
+    def _set_chart_range(self, ticker: str, rng: str) -> None:
+        self._chart_range = rng
+        if getattr(self, "_detail_ticker", None) == ticker:
+            self._show_stock_detail(ticker)
+
+    def _open_in_openbar(self, ticker: str) -> None:
+        """Launch OpenBar if needed, sync fast/slow MAs, and open ``ticker``."""
+        s = getattr(self, "settings", {}) or {}
+        url = str(s.get("openbar_url", "http://127.0.0.1:19836") or "")
+        tf = str(s.get("timeframe", "D") or "D")
+        fast_ma = (
+            str(s.get("fast_ma_type", "HMA")),
+            int(s.get("fast_ma_len", 40) or 40),
+        )
+        slow_ma = (
+            str(s.get("slow_ma_type", "EMA")),
+            int(s.get("slow_ma_len", 50) or 50),
+        )
+        us = is_us()
+
+        def _run():
+            from ..api.openbar_client import (
+                format_openbar_symbol,
+                open_or_launch_chart,
+            )
+
+            sym = format_openbar_symbol(ticker, us=us)
+            ok, msg = open_or_launch_chart(
+                url,
+                sym,
+                tf,
+                fast_ma=fast_ma,
+                slow_ma=slow_ma,
+            )
+            kind = "success" if ok else "error"
+            try:
+                self._safe_update(lambda: self._toast(msg, kind))
+            except Exception:
+                logger.debug("OpenBar toast skipped", exc_info=True)
+
+        threading.Thread(target=_run, daemon=True).start()
+
+    def _price_chart_card(self, ticker: str, row: dict, c: dict) -> ft.Container:
+        """Build the OHLCV chart card with MA/POC overlays and range chips."""
+        from ..backend.scoring import get_ma
+        from .views_charts import build_candlestick_chart, build_price_chart
+
+        px_tail = row.get("px_tail") or []
+        key = self._chart_cache_key(ticker)
+        _, _period, tf = key
+        tf_name = {"D": "Daily", "W": "Weekly", "M": "Monthly"}.get(tf, "Daily")
+
+        if key not in self._chart_dfs:
+            self._start_chart_load(ticker)
+            base_chart = build_price_chart(
+                closes=px_tail,
+                c=c,
+                width=600,
+                height=240,
+                title="",
+            )
+            return ft.Container(
+                content=ft.Column(
+                    [
+                        ft.Row(
+                            [
+                                ft.Text(
+                                    f"{ticker} · {tf_name}",
+                                    size=12,
+                                    weight=ft.FontWeight.BOLD,
+                                    color=c["text"],
+                                    expand=True,
+                                ),
+                                ft.Text(
+                                    "Loading full chart…",
+                                    size=FS_XS,
+                                    color=c["text_dim"],
+                                ),
+                            ],
+                            vertical_alignment=ft.CrossAxisAlignment.CENTER,
+                        ),
+                        base_chart,
+                    ],
+                    spacing=4,
+                )
+            )
+
+        df = self._chart_dfs.get(key)
+        s = getattr(self, "settings", {}) or {}
+        fast_type = str(s.get("fast_ma_type", "HMA"))
+        fast_len = int(s.get("fast_ma_len", 40) or 40)
+        slow_type = str(s.get("slow_ma_type", "EMA"))
+        slow_len = int(s.get("slow_ma_len", 50) or 50)
+
+        rng = self._chart_range if self._chart_range in self._CHART_RANGES else "6M"
+        bars = self._RANGE_BARS.get(tf, self._RANGE_BARS["D"]).get(rng)
+
+        fast_ma = None
+        slow_ma = None
+        view_df = df
+        if df is not None and not df.empty and "close" in df.columns:
+            vol_s = df["volume"] if "volume" in df.columns else None
+            try:
+                fast_ma = get_ma(fast_type, df["close"], fast_len, vol_s)
+            except (ValueError, TypeError):
+                logger.debug("Fast MA overlay skipped for %s", ticker, exc_info=True)
+            try:
+                slow_ma = get_ma(slow_type, df["close"], slow_len, vol_s)
+            except (ValueError, TypeError):
+                logger.debug("Slow MA overlay skipped for %s", ticker, exc_info=True)
+            if bars is not None and len(df) > bars:
+                view_df = df.iloc[-bars:]
+                if fast_ma is not None:
+                    fast_ma = fast_ma.iloc[-bars:]
+                if slow_ma is not None:
+                    slow_ma = slow_ma.iloc[-bars:]
+
+        poc = row.get("vp_poc")
+        chart_ctrl = build_candlestick_chart(
+            view_df,
+            c=c,
+            fast_ma=fast_ma,
+            slow_ma=slow_ma,
+            fast_label=f"{fast_type}{fast_len}",
+            slow_label=f"{slow_type}{slow_len}",
+            poc=poc,
+            width=600,
+            height=280,
+            price_decimals=profile().price_decimals,
+            fallback_closes=px_tail,
+        )
+
+        range_chips = []
+        for opt in self._CHART_RANGES:
+            active = opt == rng
+            range_chips.append(
+                ft.Container(
+                    content=ft.Text(
+                        opt,
+                        size=FS_XS,
+                        weight=ft.FontWeight.BOLD if active else ft.FontWeight.NORMAL,
+                        color=c["cyan"] if active else c["text_dim"],
+                    ),
+                    bgcolor=ft.Colors.with_opacity(0.14, c["cyan"])
+                    if active
+                    else c["card"],
+                    border=_border_all(1, c["cyan"] if active else c["border"]),
+                    border_radius=RADIUS_SM,
+                    padding=_padding_only(left=7, right=7, top=2, bottom=2),
+                    on_click=lambda _, r=opt, t=ticker: self._set_chart_range(t, r),
+                )
+            )
+
+        legend_items = [
+            ft.Text(f"{fast_type}{fast_len}", size=FS_XS, color=c["blue"]),
+            ft.Text(f"{slow_type}{slow_len}", size=FS_XS, color=c["orange"]),
+        ]
+        if poc is not None:
+            legend_items.append(ft.Text("POC", size=FS_XS, color=c["yellow"]))
+
+        toolbar = ft.Row(
+            [
+                ft.Text(
+                    f"{ticker} · {tf_name}",
+                    size=12,
+                    weight=ft.FontWeight.BOLD,
+                    color=c["text"],
+                ),
+                ft.Row(legend_items, spacing=8),
+                ft.Container(expand=True),
+                ft.Row(range_chips, spacing=4),
+            ],
+            spacing=8,
+            vertical_alignment=ft.CrossAxisAlignment.CENTER,
+        )
+        return ft.Container(content=ft.Column([toolbar, chart_ctrl], spacing=4))
+
     def _build_detail_panel(self, row: dict, c: dict) -> ft.Container:
         """Build the full-width detail panel for a single stock."""
         from ..shared.trade_reasons import build_trade_reasons
-        from .views_charts import build_price_chart, build_score_breakdown
+        from .views_charts import build_score_breakdown
 
         ticker = row.get("ticker", "?")
         total = _score_of(row)
@@ -360,6 +592,19 @@ class DetailViewMixin:
                         border_radius=RADIUS_SM,
                         padding=_padding_only(left=8, right=8, top=3, bottom=3),
                     ),
+                    *(
+                        [
+                            ft.IconButton(
+                                icon=ft.Icons.CANDLESTICK_CHART_ROUNDED,
+                                icon_size=16,
+                                icon_color=c["cyan"],
+                                tooltip="Open in OpenBar",
+                                on_click=lambda _, t=ticker: self._open_in_openbar(t),
+                            )
+                        ]
+                        if self.settings.get("openbar_enabled")
+                        else []
+                    ),
                     ft.IconButton(
                         icon=ft.Icons.SEARCH_ROUNDED,
                         icon_size=16,
@@ -409,14 +654,7 @@ class DetailViewMixin:
         )
 
         # ── Price chart ──────────────────────────────────────────────
-        px_tail = row.get("px_tail") or []
-        price_chart = build_price_chart(
-            closes=px_tail,
-            c=c,
-            width=600,
-            height=200,
-            title="Price (last 20 closes)",
-        )
+        price_chart = self._price_chart_card(ticker, row, c)
 
         # ── Score breakdown ──────────────────────────────────────────
         breakdown = build_score_breakdown(row, c, width=300, height=200)

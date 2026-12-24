@@ -106,6 +106,9 @@ def make_app():
     app._row_cells = {}
     app._inst_attempted = set()
     app._inst_done = set()
+    app._chart_attempted = set()
+    app._chart_dfs = {}
+    app._chart_range = "6M"
     app.filter_text = ""
     app.sort_col = None
     app.sort_reverse = False

@@ -1,0 +1,198 @@
+"""Detail panel — built-in full OHLCV chart & opt-in OpenBar launcher button."""
+
+from __future__ import annotations
+
+from unittest.mock import patch
+
+import flet as ft
+import pandas as pd
+
+from scanner.tests.ui.conftest import make_app as _make_app
+from scanner.tests.ui.conftest import wait_until
+
+
+def _sample_df(n=150):
+    dates = pd.date_range("2025-07-01", periods=n, freq="D")
+    closes = [100.0 + i * 0.5 for i in range(n)]
+    opens = [cl - 0.3 for cl in closes]
+    return pd.DataFrame(
+        {
+            "open": opens,
+            "high": [cl + 1.0 for cl in closes],
+            "low": [o - 1.0 for o in opens],
+            "close": closes,
+            "volume": [10_000.0 + i * 100 for i in range(n)],
+        },
+        index=dates,
+    )
+
+
+def _row(ticker="RELIANCE"):
+    return {
+        "ticker": ticker,
+        "total": 68.0,
+        "close": 175.0,
+        "combined_rating": "GOOD",
+        "entry_signal": True,
+        "trend_dir": "Bull",
+        "px_tail": [150.0 + i for i in range(20)],
+        "vp_poc": 140.0,
+    }
+
+
+def _collect_controls(ctrl, out=None):
+    if out is None:
+        out = []
+    out.append(ctrl)
+    for attr in ("controls", "content"):
+        child = getattr(ctrl, attr, None)
+        if isinstance(child, list):
+            for item in child:
+                _collect_controls(item, out)
+        elif child is not None and not isinstance(child, (str, int, float, bool)):
+            try:
+                _collect_controls(child, out)
+            except (AttributeError, TypeError):
+                pass
+    return out
+
+
+def _open(app, row):
+    app.all_results = [row]
+    app._start_institutional_load = lambda t: None
+    app._show_stock_detail(row["ticker"])
+
+
+class TestDetailChartAndOpenBar:
+    def test_loading_state_shows_fallback_and_triggers_once(self):
+        app = _make_app()
+        started = []
+        app._start_chart_load = lambda t: started.append(t)
+        _open(app, _row())
+        texts = [
+            x.value
+            for x in _collect_controls(app.table_column)
+            if isinstance(x, ft.Text)
+        ]
+        assert "Loading full chart…" in texts
+        assert started == ["RELIANCE"]
+
+    def test_cached_df_renders_toolbar_legend_and_range_chips(self):
+        app = _make_app()
+        row = _row()
+        key = app._chart_cache_key("RELIANCE")
+        app._chart_dfs[key] = _sample_df(150)
+        _open(app, row)
+        texts = [
+            x.value
+            for x in _collect_controls(app.table_column)
+            if isinstance(x, ft.Text)
+        ]
+        assert "RELIANCE · Daily" in texts
+        assert "POC" in texts
+        for label in ("3M", "6M", "1Y", "All"):
+            assert label in texts
+        assert "Loading full chart…" not in texts
+
+    def test_range_chip_switches_without_refetching(self):
+        app = _make_app()
+        started = []
+        app._start_chart_load = lambda t: started.append(t)
+        key = app._chart_cache_key("RELIANCE")
+        app._chart_dfs[key] = _sample_df(150)
+        _open(app, _row())
+        app._set_chart_range("RELIANCE", "3M")
+        assert app._chart_range == "3M"
+        assert started == []
+
+    def test_stale_background_chart_load_ignored_after_switch(self):
+        app = _make_app()
+        app._toast = lambda msg, kind="info": None
+        app._detail_ticker = "TCS"
+        app.all_results = [_row("RELIANCE"), _row("TCS")]
+        renders = []
+        app._show_stock_detail = lambda t: renders.append(t)
+
+        with patch(
+            "scanner.api.data_providers.DataProvider.fetch_stock",
+            return_value=_sample_df(30),
+        ):
+            app._start_chart_load("RELIANCE")
+            assert wait_until(lambda: app._chart_cache_key("RELIANCE") in app._chart_dfs)
+        assert renders == []
+
+    def test_openbar_button_hidden_by_default_and_shown_when_enabled(self):
+        app = _make_app()
+        app._start_chart_load = lambda t: None
+        _open(app, _row())
+        tips_off = [
+            x.tooltip
+            for x in _collect_controls(app.table_column)
+            if isinstance(x, ft.IconButton)
+        ]
+        assert "Open in OpenBar" not in tips_off
+
+        app.settings["openbar_enabled"] = True
+        _open(app, _row())
+        tips_on = [
+            x.tooltip
+            for x in _collect_controls(app.table_column)
+            if isinstance(x, ft.IconButton)
+        ]
+        assert "Open in OpenBar" in tips_on
+
+    def test_open_in_openbar_reports_toast(self):
+        app = _make_app()
+        app.settings["openbar_enabled"] = True
+        app.settings["openbar_url"] = "http://127.0.0.1:19836"
+        app.settings["fast_ma_type"] = "HMA"
+        app.settings["fast_ma_len"] = 18
+        app.settings["slow_ma_type"] = "EMA"
+        app.settings["slow_ma_len"] = 44
+        toasts = []
+        app._toast = lambda msg, kind="info": toasts.append((msg, kind))
+
+        with patch(
+            "scanner.api.openbar_client.open_or_launch_chart",
+            return_value=(True, "Launched OpenBar: NSE:RELIANCE (1d) · HMA18/EMA44"),
+        ) as mock_launch:
+            app._open_in_openbar("RELIANCE")
+            assert wait_until(lambda: len(toasts) == 1)
+        assert toasts[0] == (
+            "Launched OpenBar: NSE:RELIANCE (1d) · HMA18/EMA44",
+            "success",
+        )
+        assert mock_launch.call_args.kwargs["fast_ma"] == ("HMA", 18)
+        assert mock_launch.call_args.kwargs["slow_ma"] == ("EMA", 44)
+
+    def test_grid_row_openbar_button_tracks_setting_and_calls_handler(self):
+        app = _make_app()
+        c = app.theme_colors
+        row = _row("HII")
+        cell, txt = app._build_cell("HII", c["text"], 12, True)
+        app._sentiment_badge = lambda r, colors: None
+        app._copy_ticker_button = lambda t, colors: ft.IconButton(
+            icon=ft.Icons.CONTENT_COPY, tooltip=f"Copy {t}"
+        )
+
+        # Disabled → only copy button
+        app.settings["openbar_enabled"] = False
+        app._sync_ticker_cell(cell, txt, row, "HII", c)
+        btns_off = [k for k in cell.content.controls if isinstance(k, ft.IconButton)]
+        assert [b.tooltip for b in btns_off] == ["Copy HII"]
+
+        # Enabled → candle button added alongside copy button
+        app.settings["openbar_enabled"] = True
+        app._sync_ticker_cell(cell, txt, row, "HII", c)
+        btns_on = [k for k in cell.content.controls if isinstance(k, ft.IconButton)]
+        assert [b.tooltip for b in btns_on] == ["Open HII in OpenBar", "Copy HII"]
+
+        # Re-sync reuses both buttons without duplicating or confusing them
+        app._sync_ticker_cell(cell, txt, row, "HII", c)
+        btns_resync = [k for k in cell.content.controls if isinstance(k, ft.IconButton)]
+        assert btns_resync == btns_on
+
+        called = []
+        app._open_in_openbar = lambda t: called.append(t)
+        btns_resync[0].on_click(None)
+        assert called == ["HII"]

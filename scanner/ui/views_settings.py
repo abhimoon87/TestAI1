@@ -167,6 +167,25 @@ class SettingsViewMixin:
                 _num_spec("ml_filter_mcap_min_cr", "Min market cap (₹ Cr, 0 = off)"),
             ],
         ),
+        (
+            "OpenBar (external chart)",
+            [
+                (
+                    "openbar_enabled",
+                    "Show 'Open in OpenBar' button in Stock Details",
+                    "bool",
+                    None,
+                    None,
+                ),
+                (
+                    "openbar_url",
+                    "OpenBar local API URL (enable in Settings › Data source)",
+                    "str",
+                    None,
+                    None,
+                ),
+            ],
+        ),
     ]
 
     def _settings_input(self, key, label, kind, lo, hi):
@@ -405,6 +424,13 @@ class SettingsViewMixin:
                     continue
             elif kind == "str":
                 val = (ctrl.value or "").strip()
+                if key == "openbar_url":
+                    from ..api.openbar_client import is_loopback_url
+
+                    val = val.rstrip("/")
+                    if not is_loopback_url(val):
+                        bad.append(key)
+                        continue
             else:
                 raw = (ctrl.value or "").strip()
                 try:
