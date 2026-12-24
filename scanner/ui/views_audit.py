@@ -12,6 +12,7 @@ import threading
 
 import flet as ft
 
+from ..shared.market import profile
 from .ui_kit import RADIUS_LG, RADIUS_MD
 
 
@@ -62,7 +63,7 @@ class AuditViewMixin:
         dd = getattr(self, "universe_dd", None)
         if dd is not None and getattr(dd, "value", None):
             universe = str(dd.value)
-        universe = universe or "ALL (Combined)"
+        universe = universe or profile().default_universe
 
         def _bg():
             try:

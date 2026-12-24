@@ -155,3 +155,33 @@ class TestEngineCalendarAlignment:
         # The same frames, once through the fetch layer, share one calendar.
         assert list(a.df.index) == list(trade_days)
         assert list(b.df.index) == list(trade_days)
+
+    def test_zero_losers_profit_factor_is_inf(self, tmp_path, monkeypatch):
+        from scanner.backend.backtest_models import TradeResult
+
+        engine = BacktestEngine()
+        trade = TradeResult(
+            ticker="WIN",
+            entry_date=pd.Timestamp("2025-01-02"),
+            entry_price=100.0,
+            entry_score=75.0,
+            stop_loss=92.0,
+            target_price=120.0,
+            exit_date=pd.Timestamp("2025-01-10"),
+            exit_price=120.0,
+            exit_reason="TARGET",
+            shares=10,
+            pnl=200.0,
+            pnl_pct=20.0,
+            days_held=8,
+            sector="IT",
+            investment=1000.0,
+        )
+        engine.trades = [trade]
+        engine.equity_curve = [
+            (pd.Timestamp("2025-01-02"), 1000.0),
+            (pd.Timestamp("2025-01-10"), 1200.0),
+        ]
+        m = engine._compute_metrics(1000.0, 1, 1)
+        assert m["win_rate"] == 100.0
+        assert m["profit_factor"] == float("inf")

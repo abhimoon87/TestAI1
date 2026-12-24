@@ -63,7 +63,7 @@ from ..shared.market import is_us, profile
 from ..shared.universes import ALL_STATIC, get_universe
 from .backtest import BacktestEngine
 from .backtest_indicators import precompute_nifty, precompute_stock
-from .backtest_models import TradeResult, get_sector
+from .backtest_models import get_sector
 from .backtest_position import _close_position
 from .backtest_scoring import compute_score_at_bar
 from .scoring import to_weekly
@@ -148,6 +148,7 @@ class V2Engine(BacktestEngine):
             # stop distance per share) instead of the 10% investment slice.
             merged["position_size_pct"] = 100.0
             merged["max_risk_per_trade"] = merged["risk_pct"] / 100.0
+        merged["atr_stop_multiplier"] = merged["atr_mult"]
         super().__init__(merged)
         self._pending: dict[str, Pending] = {}
         self._exit_pending: set[str] = set()
@@ -281,68 +282,8 @@ class V2Engine(BacktestEngine):
         logger.info(f"  Ready: {len(self.stocks)}/{len(tickers)} stocks loaded")
         logger.info("")
 
-    # ── Weekly helpers (week-end evaluation, no look-ahead) ──────────────────
-
-    def _week_id(self, ticker: str, bar_idx: int) -> int:
-        """Calendar-week index of a bar (matches weekly_df row order:
-        both enumerate the W periods that actually contain bars)."""
-        rolls = self._rolls[ticker]
-        return int(np.searchsorted(rolls, bar_idx, side="right"))
-
-    def _week_start(self, ticker: str, w: int) -> int:
-        """First daily-bar index of week w."""
-        rolls = self._rolls[ticker]
-        return int(rolls[w - 1]) if w > 0 else 0
-
-    def _week_ended(self, ticker: str, bar_idx: int) -> bool:
-        """True when the bar is its week's last session — the weekly close,
-        high and low are fully known then (spec evaluation point).
-
-        The last loaded bar counts only once Friday's session is in (no more
-        bars can land in this W period before the weekend); weekly-mode bars
-        carry Sunday labels and always count."""
-        per = self._periods.get(ticker)
-        if per is None:
-            return False
-        if bar_idx < len(per) - 1:
-            return bool(per[bar_idx] != per[bar_idx + 1])
-        # Last bar: only a Friday (daily) or Sunday label (weekly) closes
-        # the week — need the bar's real calendar weekday, not the
-        # period anchor's (Period.weekday is always the W-end day).
-        stock = self._stock_map.get(ticker)
-        if stock is None:
-            return False
-        wd = stock.df.index[bar_idx].weekday()
-        return wd in (4, 6)
-
-    def _weekly_cross(self, stock, w_idx: int) -> tuple[bool, bool]:
-        """(bullish, bearish) HMA x EMA cross at weekly bar w_idx."""
-        wf, ws = stock.w_hma, stock.w_ema50
-        if (
-            wf is None
-            or ws is None
-            or w_idx < 1
-            or w_idx >= len(wf)
-            or w_idx >= len(ws)
-        ):
-            return False, False
-        c_f, c_s = wf.iloc[w_idx], ws.iloc[w_idx]
-        p_f, p_s = wf.iloc[w_idx - 1], ws.iloc[w_idx - 1]
-        vals = (c_f, c_s, p_f, p_s)
-        if any(pd.isna(v) for v in vals):
-            return False, False
-        bull = c_f > c_s and p_f <= p_s
-        bear = c_f < c_s and p_f >= p_s
-        return bull, bear
-
-    def _weekly_atr_asof(self, stock, day) -> float | None:
-        s = self._w_atr.get(stock.ticker)
-        if s is None:
-            return None
-        idx = int(s.index.searchsorted(day, side="right") - 1)
-        if idx < 0:
-            return None
-        return float(s.iloc[idx])
+    # Weekly helpers (_week_id, _week_start, _week_ended, _weekly_cross,
+    # _weekly_atr_asof) and _risk_exit are inherited from BacktestEngine.
 
     def _vp_poc(self, stock, bar_idx: int) -> float | None:
         """Pine vpPOC: proportional volume bins over the weekly VP window."""
@@ -824,50 +765,6 @@ class V2Engine(BacktestEngine):
             commission_pct=self.settings.get("commission_pct", 0.0),
         )
 
-    def _risk_exit(self, pos, stock, bar) -> TradeResult | None:
-        """R-Bracket / Chandelier intraday exit. Levels carried from the
-        previous bar (orders issued on bar N fill on bar N+1 — Pine semantics)."""
-        mode = self.settings["exit_mode"]
-        if mode == "signals":
-            return None
-        high = float(bar["high"])
-        low = float(bar["low"])
-        opn = float(bar["open"])
-        day = bar.name
-        entry = pos.entry_price
-
-        if mode == "rbracket":
-            r = entry * self.settings["sl_pct"] / 100.0
-            base = entry - r
-            be = self.settings["be_act_r"]
-            if pos.peak_price >= entry + be * r:
-                stop = max(base, pos.peak_price - be * r)
-            else:
-                stop = base
-            tp = entry + r * self.settings["rr_ratio"]
-            if low <= stop:
-                exit_px = opn if opn < stop else max(stop, low)
-                return self._close(pos, exit_px, day, "RBRACKET_STOP")
-            if high >= tp:
-                exit_px = opn if opn > tp else tp  # limit: gap-up fills better
-                return self._close(pos, exit_px, day, "TARGET")
-            if high > pos.peak_price:
-                pos.peak_price = high  # riskHi for the next bar
-            return None
-
-        # chandelier: pos.stop_loss IS the chandelier stop (seeded at fill)
-        if low <= pos.stop_loss:
-            exit_px = opn if opn < pos.stop_loss else max(pos.stop_loss, low)
-            return self._close(pos, exit_px, day, "CHAND_STOP")
-        atr_w = self._weekly_atr_asof(stock, day)
-        if high > pos.peak_price:
-            pos.peak_price = high
-        if atr_w is not None and not np.isnan(atr_w) and atr_w > 0:
-            cand = pos.peak_price - self.settings["atr_mult"] * atr_w
-            if cand > pos.stop_loss:
-                pos.stop_loss = cand
-        return None
-
     def _check_exits(self, day):
         closed = []
         for pos in self.positions:
@@ -972,10 +869,10 @@ def scan_ticker_v4(
         if index_df is not None and not index_df.empty
         else None
     )
-    # V4 arms only in a bull regime (spec A) — the scanner settings dict
-    # doesn't carry the backtest's index_regime_filter flag, so enable it
-    # here to match the documented strategy.
-    eng.settings["index_regime_filter"] = True
+    # Respect an explicit False from Settings, while bare scanner dicts default on.
+    eng.settings["index_regime_filter"] = bool(
+        settings.get("index_regime_filter", True)
+    )
     eng._regime_close, eng._regime_ema = eng._index_regime_gate()
     rows = eng._scan_one_stock(stock, expired_weeks)
     return rows[0] if rows else None

@@ -11,7 +11,7 @@ from datetime import datetime, timedelta
 
 from ..api.yahoo_symbol import to_yahoo_symbol
 from ..shared.cache import TTLCache
-from ..shared.constants import has_fii_dii, score_of
+from ..shared.constants import has_fii_dii, keyword_sentiment_counts, score_of
 from ..shared.detail_specs import (
     SCORE_CATS,
     fmt_cr,
@@ -21,6 +21,7 @@ from ..shared.detail_specs import (
     spark_move,
 )
 from ..shared.market import is_us
+from ..shared.universes import SECTOR_MAP
 
 logger = logging.getLogger(__name__)
 
@@ -170,8 +171,7 @@ def _sentiment(title: str, summary: str = "") -> str:
     text = (title + " " + summary).lower()
     # Split on whitespace and hyphens to catch hyphenated words
     words = set(re.split(r"[\s\-]+", text))
-    g = len(words & SENTIMENT_GOOD)
-    b = len(words & SENTIMENT_BAD)
+    g, b = keyword_sentiment_counts(words, SENTIMENT_GOOD, SENTIMENT_BAD)
     if g > b:
         return "Good"
     if b > g:
@@ -1430,6 +1430,15 @@ def _summary_header_html(
             "Set your universe on the left, then RUN SCAN — "
             "HMA×EMA crossover • 10-factor score • news sentiment"
         )
+    sector_count = len(
+        {
+            sec
+            for r in results
+            if (sec := r.get("_ml_sector") or r.get("sector") or SECTOR_MAP.get(r.get("ticker", "")))
+        }
+    )
+    scanned_sub = f"{sector_count} sectors" if sector_count else f"{len(passed)} passed"
+    top_ticker = _html.escape(str(passed[0]["ticker"])) if passed else "—"
     return f"""<header class="hero">
   <div class="hero-pill">
     <div class="hero-row">
@@ -1469,14 +1478,14 @@ def _summary_header_html(
             <div class="num">{len(results)}</div>
             <div class="stat-meta">
                 <div class="label">Total scanned</div>
-                <div class="sub">{len({r.get("ticker", "")[:3] for r in results})} sectors</div>
+                <div class="sub">{scanned_sub}</div>
             </div>
         </div>
         <div class="stat lime">
             <div class="num">{passed[0]["total"] if passed else 0:.0f}</div>
             <div class="stat-meta">
                 <div class="label">Highest score</div>
-                <div class="sub">{passed[0]["ticker"] if passed else "—"}</div>
+                <div class="sub">{top_ticker}</div>
             </div>
         </div>
     </div>

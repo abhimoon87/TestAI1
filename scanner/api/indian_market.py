@@ -13,7 +13,7 @@ from dataclasses import dataclass
 import pandas as pd
 
 from ..shared.cache import TTLCache
-from .yahoo_symbol import yf_quote_variants
+from .yahoo_symbol import fetch_yf_info
 
 logger = logging.getLogger(__name__)
 
@@ -323,14 +323,7 @@ def fetch_52week_data(ticker: str) -> Week52Data | None:
         return Week52Data(**cached, cached=True)
 
     try:
-        import yfinance as yf
-
-        info = {}
-        for yf_ticker in yf_quote_variants(ticker):
-            info = yf.Ticker(yf_ticker).info or {}
-            if info:
-                break
-
+        info = fetch_yf_info(ticker)
         if not info:
             return None
 
@@ -398,7 +391,7 @@ def fetch_52week_data(ticker: str) -> Week52Data | None:
 # ── Unified Indian Market Data ─────────────────────────────────────────────
 
 
-def fetch_indian_market_data(ticker: str) -> dict:
+def fetch_indian_market_data(ticker: str, *, include_week52: bool = True) -> dict:
     """
     Fetch all Indian market data for a ticker.
 
@@ -412,7 +405,7 @@ def fetch_indian_market_data(ticker: str) -> dict:
     """
     delivery = fetch_delivery_data(ticker)
     fii_dii = fetch_fii_dii_activity()
-    week52 = fetch_52week_data(ticker)
+    week52 = fetch_52week_data(ticker) if include_week52 else None
 
     sources = []
     if delivery:

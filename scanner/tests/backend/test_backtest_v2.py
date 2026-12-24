@@ -1223,3 +1223,97 @@ class TestScanLatest:
         assert "TEST" in html
         assert "Entry now" in html
         assert "all gates OK" in html
+
+    def test_report_writers_create_missing_parent_directory(self, score_stub, tmp_path):
+        from scanner.backend.backtest_models import TradeResult
+        from scanner.backend.backtest_report import (
+            generate_backtest_report,
+            generate_scan_html,
+            save_trades_csv,
+        )
+
+        eng, _st, _ = self._mk(score_stub, offset=2)
+        rows = eng.scan_latest()
+        missing = tmp_path / "Reports"
+
+        scan_html = missing / "scan_v2_latest.html"
+        generate_scan_html(rows, eng.settings, eng.scan_meta, str(scan_html))
+        assert scan_html.exists()
+
+        trade = TradeResult(
+            ticker="TEST",
+            entry_date=pd.Timestamp("2025-01-03"),
+            entry_price=100.0,
+            entry_score=70.0,
+            stop_loss=92.0,
+            target_price=110.0,
+            exit_date=pd.Timestamp("2025-01-10"),
+            exit_price=110.0,
+            exit_reason="TARGET",
+            shares=10,
+            pnl=100.0,
+            pnl_pct=10.0,
+            days_held=7,
+            sector="IT",
+            investment=1000.0,
+        )
+        eng.trades = [trade]
+        eng.equity_curve = [
+            (pd.Timestamp("2025-01-03"), 100_000.0),
+            (pd.Timestamp("2025-01-10"), 100_100.0),
+        ]
+        csv_out = missing / "backtest_v2_trades.csv"
+        save_trades_csv([trade], str(csv_out))
+        assert csv_out.exists()
+
+        bt_html = missing / "backtest_v2_report.html"
+        generate_backtest_report(eng, eng._compute_metrics(100_000.0, 1, 1), str(bt_html))
+        assert bt_html.exists()
+
+
+class TestScanTickerV4:
+    def test_respects_disabled_index_regime_filter(self, monkeypatch):
+        daily = _rise_frame(n=900, flat=100, end=1000.0)
+        # Falling index (< its EMA) would block regime_ok if filter were forced on.
+        dates = daily.index
+        bear_vals = pd.Series(
+            [1000.0 - i * 0.5 for i in range(len(dates))], index=dates
+        )
+        bear_idx = pd.DataFrame(
+            {
+                "open": bear_vals,
+                "high": bear_vals + 1,
+                "low": bear_vals - 1,
+                "close": bear_vals,
+                "volume": 100_000,
+            },
+            index=dates,
+        )
+        monkeypatch.setattr(
+            backtest_v2,
+            "compute_score_at_bar",
+            lambda *a, **k: {"total": 80.0, "is_sideways": False},
+        )
+        real_precompute = backtest_v2.precompute_stock
+
+        def crafted(t, df, settings):
+            st = real_precompute(t, df, settings)
+            _craft_weekly(st, bull_week=len(st.weekly_df) - 2)
+            return st
+
+        monkeypatch.setattr(backtest_v2, "precompute_stock", crafted)
+
+        off = backtest_v2.scan_ticker_v4(
+            "TEST",
+            daily,
+            bear_idx,
+            {**backtest_v2.V2_DEFAULTS, "index_regime_filter": False},
+        )
+        on = backtest_v2.scan_ticker_v4(
+            "TEST",
+            daily,
+            bear_idx,
+            {**backtest_v2.V2_DEFAULTS, "index_regime_filter": True},
+        )
+        assert off is not None and off["state"] in ("ARMED", "TRIGGERED")
+        assert on is None  # bull regime gate blocks arming when enabled

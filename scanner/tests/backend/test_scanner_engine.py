@@ -362,6 +362,62 @@ class TestEnrichRowsInPlaceCache:
         assert entry["fundamentals"] == {"pe_ratio": 18.0}
         assert out[0]["total"] == 88.0
 
+    def test_weekly_v4_armed_row_re_evaluates_after_enrichment(self):
+        """Phase-2 upgrades ARMED -> TRIGGERED once fundamentals arrive."""
+        import scanner.backend.backtest_v2 as btv2
+
+        df = _tiny_df()
+        rows = [
+            {
+                "ticker": "V4UP",
+                "state": "ARMED",
+                "entry_signal": False,
+                "v4_missing": ["score"],
+                "v4_note": "missing: score",
+                "total": 45.0,
+            }
+        ]
+        seen = {}
+
+        def fake_v4(ticker, df_arg, index_df, settings):
+            seen["fund"] = df_arg.attrs.get("_fundamentals")
+            seen["fii"] = settings.get("_fii_is_buying")
+            return {
+                "state": "TRIGGERED",
+                "note": "all gates OK",
+                "n": 2,
+                "level": 120.0,
+                "missing": [],
+                "cross_date": pd.Timestamp("2026-09-01"),
+            }
+
+        with (
+            patch(
+                "scanner.backend.scanner_engine.fetch_fundamentals",
+                return_value={"pe_ratio": 15.0},
+            ),
+            patch(
+                "scanner.backend.scanner_engine.compute_scores",
+                return_value={"total": 72.0, "combined_rating": "GOOD"},
+            ),
+            patch.object(btv2, "scan_ticker_v4", side_effect=fake_v4),
+        ):
+            out = _enrich_rows_in_place(
+                rows,
+                {"V4UP": df},
+                settings={"strategy": "weekly_v4_swing"},
+                global_data=None,
+                timeframe="D",
+                index_df=None,
+                enrich=lambda *a, **k: {"_fii_is_buying": True},
+            )
+
+        assert seen == {"fund": {"pe_ratio": 15.0}, "fii": True}
+        assert out[0]["state"] == "TRIGGERED"
+        assert out[0]["entry_signal"] is True
+        assert out[0]["v4_missing"] == []
+        assert out[0]["v4_cross_date"] == "2026-09-01"
+
     def test_cached_none_fundamentals_failure_stays_none(self):
         """When the live retry also fails, the entry keeps fundamentals=None
         so the next scan retries again (failures are never re-cached)."""

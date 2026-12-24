@@ -12,6 +12,7 @@ from dataclasses import dataclass, field
 import requests
 
 from ..shared.cache import TTLCache
+from ..shared.constants import score_keyword_sentiment
 
 logger = logging.getLogger(__name__)
 
@@ -91,12 +92,7 @@ def _social_sentiment(text: str) -> float:
         )
     )
     all_tokens = words | emojis
-    pos = len(all_tokens & SOCIAL_POSITIVE)
-    neg = len(all_tokens & SOCIAL_NEGATIVE)
-    total = pos + neg
-    if total == 0:
-        return 0.0
-    return (pos - neg) / total
+    return score_keyword_sentiment(all_tokens, SOCIAL_POSITIVE, SOCIAL_NEGATIVE)
 
 
 # ── Reddit Provider ────────────────────────────────────────────────────────

@@ -17,7 +17,7 @@ import requests
 
 from ..shared import db
 from ..shared.cache import TTLCache
-from .yahoo_symbol import yf_quote_variants
+from .yahoo_symbol import fetch_yf_info
 
 logger = logging.getLogger(__name__)
 
@@ -67,16 +67,8 @@ def fetch_trendlyne_fundamentals(ticker: str) -> TrendlyneFundamentals | None:
         return TrendlyneFundamentals(**cached, cached=True)
 
     try:
-        import yfinance as yf
-
-        # .NS first, then one .BO retry -- BSE-only names never resolve on .NS
-        info = {}
-        for yf_ticker in yf_quote_variants(ticker):
-            info = yf.Ticker(yf_ticker).info or {}
-            if info and info.get("regularMarketPrice") is not None:
-                break
-
-        if not info or info.get("regularMarketPrice") is None:
+        info = fetch_yf_info(ticker, require_price=True)
+        if not info:
             logger.debug("Yahoo Finance: no data for %s", ticker)
             return None
 
@@ -122,17 +114,22 @@ _PROMOTER_KEEP = 12
 _promoter_lock = threading.Lock()
 
 
-def _load_promoter_history() -> dict:
-    """History blob from the kv store; empty → one-time legacy file read."""
-    data = db.kv_get_json("promoter_history", "all")
-    if isinstance(data, dict):
-        return data
+def _load_ticker_promoter_history(ticker: str) -> list:
+    """Load one ticker's promoter series from kv, falling back once to legacy stores."""
+    series = db.kv_get_json("promoter_history", ticker)
+    if isinstance(series, list):
+        return series
+    legacy = db.kv_get_json("promoter_history", "all")
+    if isinstance(legacy, dict) and isinstance(legacy.get(ticker), list):
+        return legacy[ticker]
     try:
         with open(_PROMOTER_HISTORY_PATH, encoding="utf-8") as f:
-            data = json.load(f)
+            file_data = json.load(f)
+        if isinstance(file_data, dict) and isinstance(file_data.get(ticker), list):
+            return file_data[ticker]
     except (OSError, ValueError):
-        data = {}
-    return data if isinstance(data, dict) else {}
+        pass
+    return []
 
 
 def record_promoter_snapshot(ticker: str, pct: float) -> list[list]:
@@ -146,19 +143,17 @@ def record_promoter_snapshot(ticker: str, pct: float) -> list[list]:
         return []
     today = datetime.date.today().isoformat()
     with _promoter_lock:
-        data = _load_promoter_history()
         series = [
             e
-            for e in data.get(ticker, [])
+            for e in _load_ticker_promoter_history(ticker)
             if isinstance(e, list) and len(e) == 2 and isinstance(e[1], (int, float))
         ]
         if series and series[-1][0] == today:
             return series
         series.append([today, round(float(pct), 3)])
         series = series[-_PROMOTER_KEEP:]
-        data[ticker] = series
         try:
-            db.kv_put_json("promoter_history", "all", data)
+            db.kv_put_json("promoter_history", ticker, series)
         except Exception:
             logger.debug("Promoter-history write failed", exc_info=True)
         return series
@@ -419,14 +414,7 @@ def fetch_yahoo_valuation(ticker: str) -> YahooValuation | None:
         return YahooValuation(**cached, cached=True)
 
     try:
-        import yfinance as yf
-
-        info = {}
-        for yf_ticker in yf_quote_variants(ticker):
-            info = yf.Ticker(yf_ticker).info or {}
-            if info:
-                break
-
+        info = fetch_yf_info(ticker)
         if not info:
             return None
 
@@ -475,7 +463,7 @@ def fetch_yahoo_valuation(ticker: str) -> YahooValuation | None:
 # ── Unified Fundamentals Fetcher ───────────────────────────────────────────
 
 
-def fetch_indian_fundamentals(ticker: str) -> dict:
+def fetch_indian_fundamentals(ticker: str, *, include_valuation: bool = True) -> dict:
     """
     Fetch all fundamental data from Indian market sources.
 
@@ -489,7 +477,7 @@ def fetch_indian_fundamentals(ticker: str) -> dict:
     """
     trendlyne = fetch_trendlyne_fundamentals(ticker)
     screener = fetch_peer_comparison(ticker)
-    yahoo_val = fetch_yahoo_valuation(ticker)
+    yahoo_val = fetch_yahoo_valuation(ticker) if include_valuation else None
 
     sources = []
     if trendlyne:

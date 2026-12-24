@@ -193,7 +193,9 @@ def to_weekly(df: pd.DataFrame) -> pd.DataFrame | None:
         agg["volume"] = "sum"
     if not agg:
         return None
-    resampled = d.resample("W").agg(agg).dropna()
+    resampled = d.resample("W").agg(agg)
+    subset = ["close"] if "close" in resampled.columns else None
+    resampled = resampled.dropna(subset=subset)
     result = resampled if not resampled.empty else None
     if result is not None:
         with _WEEKLY_CACHE_LOCK:

@@ -237,3 +237,44 @@ class TestAnnualSeriesAndPrice:
         mock_yf.Ticker.side_effect = RuntimeError("rate limited")
         with patch.dict("sys.modules", {"yfinance": mock_yf}):
             assert sec_edgar._latest_price("AAPL") is None
+
+    def test_close_price_arg_skips_yfinance(self):
+        mock_yf = MagicMock()
+        mock_yf.Ticker.side_effect = AssertionError("yfinance must not be called")
+        with patch.dict("sys.modules", {"yfinance": mock_yf}):
+            assert sec_edgar._latest_price("AAPL", close_price=240.0) == 240.0
+
+    def test_facts_cache_bounds_entries_and_stores_compact_series(self, monkeypatch):
+        tickers = {str(i): {"cik_str": i + 1, "ticker": f"T{i}"} for i in range(5)}
+        monkeypatch.setattr(sec_edgar, "_FACTS_CACHE_MAX", 2)
+
+        def fake_get(url, headers=None, timeout=None):
+            return _resp(tickers if "company_tickers" in url else _facts())
+
+        with patch.object(requests, "get", side_effect=fake_get):
+            for sym in ("T0", "T1", "T2"):
+                sec_edgar.fetch_sec_fundamentals(
+                    sym, email="ops@example.com", close_price=100.0
+                )
+
+        assert len(sec_edgar._facts_cache) == 2
+        for _ts, cached_val in sec_edgar._facts_cache.values():
+            assert set(cached_val) == {"eps", "rev", "ni", "equity"}
+
+    def test_data_providers_passes_cached_ohlcv_close_to_sec_edgar(self, monkeypatch):
+        from scanner.api import data_providers as dp
+
+        cached_df = pd.DataFrame(
+            {"close": [190.0, 210.0]},
+            index=pd.bdate_range("2026-01-01", periods=2),
+        )
+        dp._set_cached("AAPL", "1y", "cache", cached_df)
+        seen = {}
+
+        def fake_fetch(ticker, user_agent="", email="", close_price=None):
+            seen["close_price"] = close_price
+            return {"pe_ratio": 35.0}
+
+        monkeypatch.setattr(sec_edgar, "fetch_sec_fundamentals", fake_fetch)
+        assert dp._fetch_fundamentals_sec_edgar("AAPL") == {"pe_ratio": 35.0}
+        assert seen["close_price"] == 210.0

@@ -725,6 +725,33 @@ class ResultsViewMixin:
         )
         return ft.Container(content=w, expand=True), w
 
+    def _sync_ticker_cell(self, cell, txt, r, ticker, c):
+        """Attach the current news-sentiment badge and copy button after ticker."""
+        badge = self._sentiment_badge(r, c)
+        if badge is not None:
+            # Only the sentiment badge opens the news frame — ticker text
+            # has no handler, so it bubbles to the row → detail view.
+            badge.on_click = lambda e, t=ticker: self._toggle_stock_news(t)
+        copy_btn = None
+        if isinstance(cell.content, ft.Row):
+            copy_btn = next(
+                (k for k in cell.content.controls if isinstance(k, ft.IconButton)),
+                None,
+            )
+        if copy_btn is None:
+            copy_btn = self._copy_ticker_button(ticker, c)
+        tail = [ctrl for ctrl in (badge, copy_btn) if ctrl is not None]
+        if tail:
+            txt.expand = True
+            cell.content = ft.Row(
+                controls=[txt, *tail],
+                spacing=5,
+                vertical_alignment=ft.CrossAxisAlignment.CENTER,
+            )
+        else:
+            txt.expand = False
+            cell.content = txt
+
     def _create_row_controls(self, r, rank, c, bg, threshold):
         """Build a row's Flet controls and store text refs in the pool.
 
@@ -784,21 +811,7 @@ class ResultsViewMixin:
                 txt.max_lines = 1
                 txt.overflow = ft.TextOverflow.CLIP
                 txt.no_wrap = True
-                badge = self._sentiment_badge(r, c)
-                # Badge + client-side copy ride after the ticker; each
-                # swallows its own tap (no row → detail navigation).
-                tail = [
-                    ctrl
-                    for ctrl in (badge, self._copy_ticker_button(ticker, c))
-                    if ctrl is not None
-                ]
-                if tail:
-                    txt.expand = True
-                    cell.content = ft.Row(
-                        controls=[txt, *tail],
-                        spacing=5,
-                        vertical_alignment=ft.CrossAxisAlignment.CENTER,
-                    )
+                self._sync_ticker_cell(cell, txt, r, ticker, c)
             cell_containers.append(cell)
 
         # Sparkline (the "1M" column) — skipped when the user hid it, so
@@ -823,11 +836,6 @@ class ResultsViewMixin:
             spark_cell.on_click = lambda e, t=ticker: self._show_stock_detail(t)
             spark_cell.tooltip = "Click for detail view"
             cell_containers.append(spark_cell)
-
-        if badge is not None:
-            # Only the sentiment badge opens the news frame — ticker text
-            # has no handler, so it bubbles to the row → detail view.
-            badge.on_click = lambda e, t=ticker: self._toggle_stock_news(t)
 
         row = ft.Container(
             content=ft.Row(
@@ -903,6 +911,10 @@ class ResultsViewMixin:
             rail = rank_inner.controls[0]
             if isinstance(rail, ft.Container):
                 rail.bgcolor = accent
+
+        # Refresh prefetched news sentiment pill on pooled rows without
+        # rebuilding the row list (preserves existing copy button too).
+        self._sync_ticker_cell(row.content.controls[1], cells[1], r, ticker, c)
 
         # ENTRY cell (idx 4) wash + V4 tooltip — pooled rows outlive scans,
         # so a ticker can flip TRIGGERED/ARMED/clear between renders.

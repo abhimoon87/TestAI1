@@ -774,7 +774,7 @@ class BacktestEngine:
 
         # Profit factor
         gross_profit = sum(t.pnl for t in winners) if winners else 0
-        gross_loss = abs(sum(t.pnl for t in losers)) if losers else 1
+        gross_loss = abs(sum(t.pnl for t in losers)) if losers else 0
         profit_factor = gross_profit / gross_loss if gross_loss > 0 else float("inf")
 
         # Max drawdown

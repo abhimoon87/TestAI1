@@ -318,6 +318,25 @@ class TestPriceLink:
 
         monkeypatch.setattr(ml_mod, "get_price_history", lambda t, p: None)
         assert dp._fetch_marketlens_price("X", "1y") is None
+
+    def test_close_only_frame_survives_weekly_and_monthly_resampling(self, monkeypatch):
+        import scanner.api.data_fetcher as df_mod
+        import scanner.api.data_providers as dp
+        from scanner.backend.scoring import to_weekly
+
+        monkeypatch.setattr(ml_mod, "get_price_history", lambda t, p: self._rows(320))
+        daily = dp._fetch_marketlens_price("RELIANCE", "1y")
+        assert daily is not None
+
+        weekly = df_mod.resample_ohlcv(daily, "W")
+        monthly = df_mod.resample_ohlcv(daily, "M")
+        scoring_weekly = to_weekly(daily)
+
+        assert not weekly.empty and len(weekly) >= 40
+        assert not monthly.empty and len(monthly) >= 10
+        assert scoring_weekly is not None and len(scoring_weekly) == len(weekly)
+        # Synthetic highs/lows are not fabricated during resampling.
+        assert weekly["high"].isna().all() and weekly["low"].isna().all()
         monkeypatch.setattr(ml_mod, "get_price_history", lambda t, p: [])
         assert dp._fetch_marketlens_price("X", "1y") is None
 

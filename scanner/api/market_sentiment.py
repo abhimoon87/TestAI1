@@ -12,16 +12,11 @@ from dataclasses import dataclass, field
 import requests
 
 from ..shared.cache import TTLCache
+from ..shared.constants import score_keyword_sentiment
+from .yahoo_symbol import clean_symbol as _clean_symbol
 from .yahoo_symbol import yf_quote_variants
 
 logger = logging.getLogger(__name__)
-
-
-def _clean_symbol(ticker: str) -> str:
-    """Bare symbol for US APIs; Indian .NS/.BO suffixes are stripped."""
-    from ..shared.market import is_us
-
-    return ticker if is_us() else ticker.replace(".NS", "").replace(".BO", "")
 
 # ── Sentiment Word Lists ────────────────────────────────────────────────────
 
@@ -172,12 +167,7 @@ def _keyword_sentiment(text: str) -> float:
     if not text:
         return 0.0
     words = set(re.findall(r"\b\w+\b", text.lower()))
-    pos = len(words & POSITIVE_WORDS)
-    neg = len(words & NEGATIVE_WORDS)
-    total = pos + neg
-    if total == 0:
-        return 0.0
-    return (pos - neg) / total
+    return score_keyword_sentiment(words, POSITIVE_WORDS, NEGATIVE_WORDS)
 
 
 # ── MarketAux Provider ─────────────────────────────────────────────────────

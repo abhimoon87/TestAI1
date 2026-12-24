@@ -136,7 +136,9 @@ def resample_ohlcv(df: pd.DataFrame, timeframe: str) -> pd.DataFrame | None:
     if "volume" in df.columns:
         agg_rules["volume"] = "sum"
 
-    return df.resample(rule).agg(agg_rules).dropna()
+    resampled = df.resample(rule).agg(agg_rules)
+    subset = ["close"] if "close" in resampled.columns else None
+    return resampled.dropna(subset=subset)
 
 
 # ── Global provider instance ───────────────────────────────────────────────

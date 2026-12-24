@@ -20,7 +20,13 @@ def test_record_creates_series(monkeypatch, tmp_path):
     assert series == [[today, 51.8]]
     from scanner.shared import db
 
-    assert db.kv_get_json("promoter_history", "all") == {"RELIANCE": [[today, 51.8]]}
+    assert db.kv_get_json("promoter_history", "RELIANCE") == [[today, 51.8]]
+    assert db.kv_get_json("promoter_history", "all") is None
+
+    # Recording a second ticker writes only its own kv key.
+    fund_mod.record_promoter_snapshot("TCS", 72.1)
+    assert db.kv_get_json("promoter_history", "RELIANCE") == [[today, 51.8]]
+    assert db.kv_get_json("promoter_history", "TCS") == [[today, 72.1]]
 
 
 def test_same_day_appends_once_first_write_wins(monkeypatch, tmp_path):
@@ -307,3 +313,23 @@ def test_yahoo_valuation_both_miss_returns_none():
     with patch.dict("sys.modules", {"yfinance": mock_yf}):
         assert fund_mod.fetch_yahoo_valuation("ZQVAL") is None
     assert calls == ["ZQVAL.NS", "ZQVAL.BO"]
+
+
+def test_shared_yf_info_cache_reused_across_providers():
+    calls = []
+    mock_yf = _fake_yf(
+        calls,
+        {
+            "ZQSHARE.NS": {
+                "regularMarketPrice": 150.0,
+                "trailingPE": 18.0,
+                "priceToBook": 2.5,
+            }
+        },
+    )
+    with patch.dict("sys.modules", {"yfinance": mock_yf}):
+        fund = fund_mod.fetch_trendlyne_fundamentals("ZQSHARE")
+        val = fund_mod.fetch_yahoo_valuation("ZQSHARE")
+    assert fund is not None and fund.pe_ratio == 18.0
+    assert val is not None and val.pb_ratio == 2.5
+    assert calls == ["ZQSHARE.NS"]

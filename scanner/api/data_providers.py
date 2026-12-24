@@ -38,7 +38,7 @@ import pandas as pd
 from ..shared import db
 from ..shared.cache import TTLCache
 from ..shared.market import is_us
-from .yahoo_symbol import yf_quote_variants
+from .yahoo_symbol import fetch_yf_info, yf_quote_variants
 
 logger = logging.getLogger(__name__)
 
@@ -1296,35 +1296,13 @@ def _is_rate_limited(err: Exception) -> bool:
 
 
 def _fetch_fundamentals_yfinance(ticker: str) -> dict | None:
-    """Fetch fundamentals from yfinance .info (429-tolerant).
-
-    A burst of enrichment workers can trip Yahoo's rate limit; wait out the
-    window (2s, then 4s) before retrying instead of caching the miss.
-    Non-rate errors fail fast — retrying them only wastes the scan budget.
-    """
+    """Fetch fundamentals from yfinance .info (429-tolerant)."""
     try:
-        import yfinance as yf
-
-        info = {}
-        for attempt in range(3):
-            rate_limited = False
-            try:
-                for yf_ticker in yf_quote_variants(ticker):
-                    info = yf.Ticker(yf_ticker).info or {}
-                    if info:
-                        break
-            except Exception as e:
-                if not _is_rate_limited(e):
-                    logger.info("yfinance fundamentals failed for %s: %s", ticker, e)
-                    return None
-                rate_limited = True
-                info = {}
-            if info:
-                break
-            if not (rate_limited and attempt < 2):
-                break  # no data (not a rate limit) — fail fast
-            time.sleep(2 * (attempt + 1))  # 2s, 4s
-
+        info = fetch_yf_info(
+            ticker,
+            rate_limit_retries=2,
+            is_rate_limited=_is_rate_limited,
+        )
         if not info:
             return None
 
@@ -1358,6 +1336,29 @@ def _fetch_fundamentals_yfinance(ticker: str) -> dict | None:
         return None
 
 
+def _cached_latest_close(ticker: str) -> float | None:
+    """Latest positive close from cached OHLCV/archive to avoid redundant HTTP."""
+    for period in ("1y", "2y", "6mo", "3y", "5y"):
+        df = _get_cached(ticker, period, "cache")
+        if df is not None and not df.empty and "close" in df.columns:
+            closes = df["close"].dropna()
+            if not closes.empty:
+                px = float(closes.iloc[-1])
+                if px > 0:
+                    return px
+    try:
+        arch = db.archive_get(ticker)
+        if arch is not None and not arch.empty and "close" in arch.columns:
+            closes = arch["close"].dropna()
+            if not closes.empty:
+                px = float(closes.iloc[-1])
+                if px > 0:
+                    return px
+    except Exception:
+        pass
+    return None
+
+
 def _fetch_fundamentals_sec_edgar(ticker: str) -> dict | None:
     """SEC EDGAR keyless XBRL company facts (contact email required)."""
     try:
@@ -1367,6 +1368,7 @@ def _fetch_fundamentals_sec_edgar(ticker: str) -> dict | None:
             ticker,
             user_agent=_get_api_key("SEC_EDGAR_USER_AGENT"),
             email=_get_api_key("SEC_EDGAR_EMAIL"),
+            close_price=_cached_latest_close(ticker),
         )
     except Exception as e:
         logger.info("SEC EDGAR fundamentals failed for %s: %s", ticker, e)

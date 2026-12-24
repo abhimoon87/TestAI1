@@ -74,9 +74,11 @@ def test_market_toggle_switches_defaults_labels_and_persists():
     app.results = list(app.all_results)
     app.filtered_results = list(app.all_results)
 
+    before_updates = app.page.update_calls
     app._on_market_change(SimpleNamespace(control=SimpleNamespace(selected=["US"])))
     if getattr(app, "_persist_thread", None) is not None:
         app._persist_thread.join(5)
+    assert app.page.update_calls == before_updates + 1
 
     assert get_market() == "US"
     assert store.load_settings()["market"] == "US"

@@ -17,6 +17,7 @@ _TICKERS_URL = "https://www.sec.gov/files/company_tickers.json"
 _FACTS_URL = "https://data.sec.gov/api/xbrl/companyfacts/CIK{cik:010d}.json"
 _TICKERS_TTL = 24 * 3600
 _FACTS_TTL = 6 * 3600
+_FACTS_CACHE_MAX = 64
 
 _cache_lock = threading.Lock()
 _tickers_cache: tuple[float, dict[str, int]] | None = None
@@ -78,6 +79,33 @@ def _resolve_cik(ticker: str, tickers: dict[str, int]) -> int | None:
     return None
 
 
+def _extract_series_bundle(facts: dict) -> dict[str, list[tuple[str, float]]]:
+    """Extract only the four small series needed, so raw XBRL JSON isn't retained."""
+    return {
+        "eps": _annual_series(
+            facts, ("EarningsPerShareDiluted", "EarningsPerShareBasic"), "USD/shares"
+        ),
+        "rev": _annual_series(
+            facts,
+            (
+                "Revenues",
+                "RevenueFromContractWithCustomerExcludingAssessedTax",
+                "SalesRevenueNet",
+            ),
+            "USD",
+        ),
+        "ni": _annual_series(facts, ("NetIncomeLoss",), "USD"),
+        "equity": _annual_series(
+            facts,
+            (
+                "StockholdersEquity",
+                "StockholdersEquityIncludingPortionAttributableToNoncontrollingInterest",
+            ),
+            "USD",
+        ),
+    }
+
+
 def _fetch_facts(cik: int, headers: dict) -> dict:
     now = time.time()
     with _cache_lock:
@@ -91,9 +119,15 @@ def _fetch_facts(cik: int, headers: dict) -> dict:
     facts = resp.json()
     if not isinstance(facts, dict):
         raise ValueError("unexpected SEC companyfacts payload")
+    bundle = _extract_series_bundle(facts)
     with _cache_lock:
-        _facts_cache[cik] = (now, facts)
-    return facts
+        expired = [k for k, (ts, _) in _facts_cache.items() if now - ts >= _FACTS_TTL]
+        for k in expired:
+            _facts_cache.pop(k, None)
+        while len(_facts_cache) >= _FACTS_CACHE_MAX:
+            _facts_cache.pop(next(iter(_facts_cache)), None)
+        _facts_cache[cik] = (now, bundle)
+    return bundle
 
 
 def _annual_series(
@@ -138,8 +172,15 @@ def _growth(series: list[tuple[str, float]]) -> float | None:
     return round((latest - prev) / abs(prev) * 100.0, 2)
 
 
-def _latest_price(ticker: str) -> float | None:
-    """Latest close for P/E (SEC facts carry no market price)."""
+def _latest_price(ticker: str, close_price: float | None = None) -> float | None:
+    """Latest close for P/E (uses cached/caller close when available)."""
+    if close_price is not None:
+        try:
+            px = float(close_price)
+            if px > 0:
+                return px
+        except (TypeError, ValueError):
+            pass
     try:
         import yfinance as yf
     except ImportError:
@@ -157,32 +198,18 @@ def _latest_price(ticker: str) -> float | None:
         return None
 
 
-def _extract_fundamentals(ticker: str, facts: dict) -> dict | None:
-    eps_series = _annual_series(
-        facts, ("EarningsPerShareDiluted", "EarningsPerShareBasic"), "USD/shares"
-    )
-    rev_series = _annual_series(
-        facts,
-        (
-            "Revenues",
-            "RevenueFromContractWithCustomerExcludingAssessedTax",
-            "SalesRevenueNet",
-        ),
-        "USD",
-    )
-    ni_series = _annual_series(facts, ("NetIncomeLoss",), "USD")
-    equity_series = _annual_series(
-        facts,
-        (
-            "StockholdersEquity",
-            "StockholdersEquityIncludingPortionAttributableToNoncontrollingInterest",
-        ),
-        "USD",
-    )
+def _extract_fundamentals(
+    ticker: str, facts: dict, close_price: float | None = None
+) -> dict | None:
+    bundle = facts if "eps" in facts else _extract_series_bundle(facts)
+    eps_series = bundle["eps"]
+    rev_series = bundle["rev"]
+    ni_series = bundle["ni"]
+    equity_series = bundle["equity"]
 
     pe_ratio = None
     if eps_series and eps_series[-1][1] > 0:
-        price = _latest_price(ticker)
+        price = _latest_price(ticker, close_price=close_price)
         if price:
             pe_ratio = round(price / eps_series[-1][1], 2)
 
@@ -202,7 +229,10 @@ def _extract_fundamentals(ticker: str, facts: dict) -> dict | None:
 
 
 def fetch_sec_fundamentals(
-    ticker: str, user_agent: str = "", email: str = ""
+    ticker: str,
+    user_agent: str = "",
+    email: str = "",
+    close_price: float | None = None,
 ) -> dict | None:
     """Fetch the four score fields from SEC EDGAR company facts."""
     headers = _headers(user_agent, email)
@@ -214,7 +244,7 @@ def fetch_sec_fundamentals(
         if cik is None:
             return None
         facts = _fetch_facts(cik, headers)
-        return _extract_fundamentals(ticker, facts)
+        return _extract_fundamentals(ticker, facts, close_price=close_price)
     except Exception as e:
         logger.info("SEC EDGAR fundamentals failed for %s: %s", ticker, e)
         return None

@@ -1368,16 +1368,6 @@ class LayoutViewMixin:
             self.topicks_column.controls.append(card)
 
     # ── Market readout (hero card) ────────────────────────────────────────
-    # The hero shows the latest NIFTY 50 level / day change plus a strip of
-    # secondary indices, fetched through the same provider chain the scan
-    # engine uses (4 h disk cache, so this never duplicates a scan's download
-    # and quietly no-ops offline). Extra indices are each capped at 8 s so an
-    # offline launch cannot stall the daemon warm-up for long.
-    _EXTRA_INDICES = (
-        ("^NSEBANK", "BANK NIFTY"),
-        ("^BSESN", "SENSEX"),
-        ("^CNXIT", "NIFTY IT"),
-    )
 
     @staticmethod
     def _quote_from_df(df) -> dict | None:

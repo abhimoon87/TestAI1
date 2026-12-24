@@ -91,3 +91,19 @@ def has_fii_dii(r: dict) -> bool:
         return True
     series = (r.get("_shareholding") or {}).get("series") or {}
     return "foreign_institutions" in series or "domestic_institutions" in series
+
+
+def keyword_sentiment_counts(
+    tokens: set[str], positive: set[str], negative: set[str]
+) -> tuple[int, int]:
+    """Count matching positive/negative keyword tokens."""
+    return len(tokens & positive), len(tokens & negative)
+
+
+def score_keyword_sentiment(
+    tokens: set[str], positive: set[str], negative: set[str]
+) -> float:
+    """Normalized keyword sentiment score in [-1.0, 1.0]."""
+    pos, neg = keyword_sentiment_counts(tokens, positive, negative)
+    total = pos + neg
+    return (pos - neg) / total if total else 0.0

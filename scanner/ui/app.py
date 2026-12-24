@@ -893,7 +893,7 @@ class ScannerApp(
         except Exception:
             logger.info("Market UI sync failed", exc_info=True)
         try:
-            self._clear_results()
+            self._clear_results(update=False)
         except Exception:
             logger.info("Clearing results on market switch failed", exc_info=True)
         self._log(f"Market switched to {p.label}")
@@ -905,7 +905,7 @@ class ScannerApp(
         except Exception:
             logger.info("Market switch update failed", exc_info=True)
 
-    def _on_universe_change(self, _e):
+    def _on_universe_change(self, _e, *, update: bool = True):
         choice = self.universe_dd.value or profile().default_universe
         try:
             base = len(UNIVERSES.get(choice, []))
@@ -930,7 +930,8 @@ class ScannerApp(
         is_watchlist = "WATCHLIST" in choice.upper()
         self.universe_count_container.visible = is_watchlist
         self.watchlist_import_container.visible = is_watchlist
-        self.page.update()
+        if update:
+            self.page.update()
 
         def _bg():
             try:
@@ -996,7 +997,7 @@ class ScannerApp(
             ]
             self.universe_dd.options.append(ft.dropdown.Option(name))
             self.universe_dd.value = name
-            self._on_universe_change(None)
+            self._on_universe_change(None, update=False)
             self._toast(f"Imported {len(tickers)} tickers — ready to scan", "success")
             self.page.update()
         except Exception as ex:
@@ -1443,7 +1444,7 @@ class ScannerApp(
         self._persist_thread = t
         t.start()
 
-    def _clear_results(self, e=None):
+    def _clear_results(self, e=None, *, update: bool = True):
         with self._results_lock:
             self.results = []
             self.all_results = []
@@ -1483,7 +1484,8 @@ class ScannerApp(
         self.clear_btn.disabled = True
         self._log("Results cleared")
         self._persist_results_bg([])
-        self.page.update()
+        if update:
+            self.page.update()
 
     def _clear_log(self, e=None):
         try:

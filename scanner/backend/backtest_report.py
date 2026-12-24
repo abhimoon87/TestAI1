@@ -8,7 +8,14 @@ No external assets — opens offline in any browser.
 from __future__ import annotations
 
 import json
+import os
 from typing import TYPE_CHECKING
+
+
+def _ensure_parent_dir(filepath: str) -> None:
+    parent = os.path.dirname(os.path.abspath(filepath))
+    if parent:
+        os.makedirs(parent, exist_ok=True)
 
 import pandas as pd
 
@@ -1151,7 +1158,8 @@ def generate_backtest_report(
             f"</svg>"
         )
 
-        dds_min = min(dds, default=-0.01) or -0.01
+        raw_dd_min = min(dds, default=0.0)
+        dds_min = raw_dd_min or -0.01
         dH = 170
         dT, dB = 14, 30
 
@@ -1160,7 +1168,8 @@ def generate_backtest_report(
 
         dpts = " ".join(f"{sx(i):.1f},{ddy(d):.1f}" for i, d in enumerate(dds))
         darea = f"{sx(0):.1f},{ddy(0):.1f} {dpts} {sx(n - 1):.1f},{ddy(0):.1f}"
-        min_i = dds.index(dds_min)
+        min_i = dds.index(raw_dd_min) if dds else 0
+        min_y = ddy(raw_dd_min)
         dd_svg = (
             f'<svg viewBox="0 0 {W} {dH}" data-m="{mL}" data-w="{W - mR - mL}" font-family="ui-monospace,monospace">'
             f'<polygon points="{darea}" fill="rgba(251,113,133,.18)"/>'
@@ -1170,9 +1179,9 @@ def generate_backtest_report(
             f'<text x="{mL - 8}" y="{ddy(0) + 4:.1f}" fill="#5c7186" font-size="12" text-anchor="end">0%</text>'
             f'<text x="{mL - 8}" y="{ddy(dds_min) + 4:.1f}" fill="#5c7186" font-size="12" '
             f'text-anchor="end">{dds_min * 100:.0f}%</text>'
-            f'<circle cx="{sx(min_i):.1f}" cy="{ddy(dds_min):.1f}" r="4" fill="#fb7185"/>'
-            f'<text x="{sx(min_i):.1f}" y="{ddy(dds_min) + 20:.1f}" fill="#fb7185" font-size="12" '
-            f'text-anchor="middle">max {abs(dds_min) * 100:.1f}%</text>'
+            f'<circle cx="{sx(min_i):.1f}" cy="{min_y:.1f}" r="4" fill="#fb7185"/>'
+            f'<text x="{sx(min_i):.1f}" y="{min_y + 20:.1f}" fill="#fb7185" font-size="12" '
+            f'text-anchor="middle">max {abs(raw_dd_min) * 100:.1f}%</text>'
             f'<line class="cross" x1="0" y1="0" x2="0" y2="{dH}" stroke="#5eead4" '
             f'stroke-width="1" style="opacity:0"/>'
             f"</svg>"
@@ -1331,6 +1340,7 @@ def generate_backtest_report(
 </body>
 </html>"""
 
+    _ensure_parent_dir(filepath)
     with open(filepath, "w", encoding="utf-8") as f:
         f.write(report_html)
     print(f"\n  HTML report saved: {filepath}")
@@ -1360,6 +1370,7 @@ def save_trades_csv(
     ]
 
     df = pd.DataFrame(rows)
+    _ensure_parent_dir(filepath)
     df.to_csv(filepath, index=False)
     print(f"  Trades CSV saved: {filepath}")
 
@@ -1572,6 +1583,7 @@ def generate_scan_html(
 </body>
 </html>"""
 
+    _ensure_parent_dir(filepath)
     with open(filepath, "w", encoding="utf-8") as f:
         f.write(report_html)
     print(f"  Scan HTML saved: {filepath}")

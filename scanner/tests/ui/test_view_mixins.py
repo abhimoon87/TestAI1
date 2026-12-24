@@ -325,7 +325,7 @@ class TestBuildSettingsView:
 
         app._run_apply_fixes()
 
-        wait_until(lambda: getattr(app, "stale_fix_running", False))
+        wait_until(lambda: not getattr(app, "stale_fix_running", False))
         log = " ".join(app.logged)
         assert "Fix done" in log
         assert "STALECO" in log
@@ -363,7 +363,7 @@ class TestBuildSettingsView:
 
         app._run_apply_fixes()
 
-        wait_until(lambda: getattr(app, "stale_fix_running", False))
+        wait_until(lambda: not getattr(app, "stale_fix_running", False))
         assert app._last_audit_res is fresh  # NOT clobbered to None
 
     def test_failed_audit_clears_result_and_disables_apply(self, monkeypatch):
@@ -381,7 +381,7 @@ class TestBuildSettingsView:
 
         app._run_stale_audit()
 
-        wait_until(lambda: getattr(app, "stale_audit_running", False))
+        wait_until(lambda: not getattr(app, "stale_audit_running", False))
         assert app._last_audit_res is None
         assert app.stale_fix_btn.disabled is True
 
@@ -1368,6 +1368,29 @@ class TestNewsPrefetch:
         assert any(fn == app._flush_news_badges for fn in app._deferred)
         assert any("News prefetched for 3/3 top stocks" in m for m in app.logged)
 
+    def test_flush_news_badges_updates_pooled_rows_in_place(self):
+        app = _make_app()
+        row = _row(ticker="TCS", total=85)
+        app.all_results = [row]
+        app.filtered_results = [row]
+        app.results = [row]
+        app._render_current_page()
+        assert "TCS" in app._row_pool
+
+        # Initially no news badge: ticker cell has just Text (or Text + copy btn).
+        ticker_cell = app._row_pool["TCS"].content.controls[1]
+        assert not isinstance(ticker_cell.content, ft.Row)
+
+        row["_article_count"] = 3
+        row["_sentiment_score"] = 0.6
+        app._flush_news_badges()
+
+        # Pooled row was updated in place with the badge attached after ticker text.
+        ticker_cell_after = app._row_pool["TCS"].content.controls[1]
+        assert isinstance(ticker_cell_after.content, ft.Row)
+        badge = ticker_cell_after.content.controls[1]
+        assert badge.content.controls[1].value == "3"
+
     def test_keeps_existing_enrichment_counts(self, monkeypatch):
         row = _row(ticker="A", total=90, _article_count=7, _sentiment_score=0.5)
         app = self._app([row])
@@ -1818,3 +1841,73 @@ class TestInstFilterCheckboxLayout:
         ]
         assert titles and controls.index(titles[0]) < idx_cb
         assert cb.on_change is not None
+
+
+class TestSettingsSaveAndCsvExport:
+    def test_save_settings_validates_bounds_and_persists(self, monkeypatch):
+        from scanner.backend import settings_store as store_mod
+
+        app = _make_app()
+        app._build_ui()
+        app._build_settings_view()
+        saved = {}
+        monkeypatch.setattr(
+            store_mod, "save_settings", lambda s: saved.update(s)
+        )
+        toasts = []
+        app._toast = lambda msg, kind="info": toasts.append((msg, kind))
+        monkeypatch.setattr(app, "_show_view", lambda name: toasts.append(("view", name)))
+
+        # Reject out-of-range fast_ma_len (< 2)
+        app._settings_inputs["fast_ma_len"].value = "1"
+        app._save_settings_page()
+        assert "fast_ma_len" in app._settings_error.value
+        assert not saved
+
+        # Accept valid updated value
+        app._settings_inputs["fast_ma_len"].value = "21"
+        app._save_settings_page()
+        assert app._settings_error.value == ""
+        assert saved["fast_ma_len"] == 21
+        assert ("Settings saved", "success") in toasts
+
+    def test_export_csv_creates_file_in_reports_dir(self, monkeypatch, tmp_path):
+        import csv
+
+        import scanner.ui.views_export as exp_mod
+
+        app = _make_app()
+        app.results = [_row(ticker="TCS", total=78.0)]
+        reports = tmp_path / "Reports"
+        monkeypatch.setattr(exp_mod, "REPORTS_DIR", str(reports))
+        app._toast = lambda msg, kind="info": app.logged.append(msg)
+
+        app._export_csv()
+        assert wait_until(lambda: list(reports.glob("scanner_results_*.csv")))
+        csv_file = next(reports.glob("scanner_results_*.csv"))
+        with open(csv_file, encoding="utf-8", newline="") as f:
+            rows = list(csv.reader(f))
+        assert rows[0][:3] == ["Rank", "Ticker", "Score"]
+        assert rows[1][:3] == ["1", "TCS", "78.0"]
+
+    def test_us_audit_defaults_to_sp500_when_universe_empty(self, monkeypatch):
+        from scanner.shared.market import set_market
+
+        set_market("US")
+        app = _make_app()
+        app.universe_dd = type("DD", (), {"value": ""})()
+        seen = []
+        app._audit_report = lambda u: (
+            seen.append(u) or {
+                "unannotated_stale": [],
+                "annotated_stale": [],
+                "missing": [],
+                "annotated_fresh": [],
+                "rename_suggestions": {},
+            },
+            "ok",
+        )
+        app._toast = lambda *a, **k: None
+        app._run_stale_audit()
+        assert wait_until(lambda: not getattr(app, "stale_audit_running", False))
+        assert seen == ["S&P 500"]

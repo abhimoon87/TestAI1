@@ -11,15 +11,9 @@ from dataclasses import dataclass, field
 import requests
 
 from ..shared.cache import TTLCache
+from .yahoo_symbol import clean_symbol as _clean_symbol
 
 logger = logging.getLogger(__name__)
-
-
-def _clean_symbol(ticker: str) -> str:
-    """Bare symbol for US APIs; Indian .NS/.BO suffixes are stripped."""
-    from ..shared.market import is_us
-
-    return ticker if is_us() else ticker.replace(".NS", "").replace(".BO", "")
 
 # ── Cache ───────────────────────────────────────────────────────────────────
 

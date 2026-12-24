@@ -57,7 +57,12 @@ from .scoring import (
     compute_scores,
     get_direction,
 )
-from .settings_store import ScannerSettings, get_api_key, load_api_config
+from .settings_store import (
+    DEFAULT_SETTINGS,
+    ScannerSettings,
+    get_api_key,
+    load_api_config,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -131,6 +136,20 @@ def _scan_timeframe(settings: dict, timeframe: str) -> str:
     return timeframe
 
 
+def _apply_v4_fields(row: dict, v4: dict) -> None:
+    """Map scan_ticker_v4() output fields onto a scanner result row."""
+    state = v4.get("state")
+    row["entry_signal"] = state == "TRIGGERED"
+    row["entry_missing"] = []  # daily gates don't apply; v4_missing does
+    row["state"] = state
+    row["v4_note"] = v4.get("note") or ""
+    row["v4_n"] = v4.get("n")
+    row["v4_level"] = v4.get("level")
+    row["v4_missing"] = v4.get("missing") or []
+    cd = v4.get("cross_date")
+    row["v4_cross_date"] = str(cd.date()) if cd is not None else None
+
+
 def _score_ticker_v4(
     ticker: str,
     df: Any,
@@ -179,16 +198,7 @@ def _score_ticker_v4(
             return None, "no_score"
         if not rating_ok_for_trend_filter(trend_filter, scores.get("combined_rating")):
             return None, "poor_rating"
-        state = v4.get("state")
-        scores["entry_signal"] = state == "TRIGGERED"
-        scores["entry_missing"] = []  # daily gates don't apply; v4_missing does
-        scores["state"] = state
-        scores["v4_note"] = v4.get("note") or ""
-        scores["v4_n"] = v4.get("n")
-        scores["v4_level"] = v4.get("level")
-        scores["v4_missing"] = v4.get("missing") or []
-        cd = v4.get("cross_date")
-        scores["v4_cross_date"] = str(cd.date()) if cd is not None else None
+        _apply_v4_fields(scores, v4)
         scores["ticker"] = ticker
         direction = "Bull" if scores.get("ma_bullish") else "Bear"
         scores["trend_dir"] = direction
@@ -321,7 +331,7 @@ def _score_ticker(
 _PROVIDER_FLAG_PREFIXES = (
     (("_sentiment", "_article"), "use_market_sentiment"),
     (("_social", "_mention"), "use_social_sentiment"),
-    (("_delivery", "_fii", "_dii", "_institutional", "_52w"), "use_indian_market"),
+    (("_delivery", "_fii", "_dii", "_institutional"), "use_indian_market"),
     (
         ("_pe_relative", "_is_quality", "_valuation", "_promoter"),
         "use_indian_fundamentals",
@@ -354,7 +364,7 @@ def _cached_providers_for_settings(cached_providers: dict | None, settings: dict
     """
     providers = dict(cached_providers or {})
     for prefixes, flag in _PROVIDER_FLAG_PREFIXES:
-        if settings.get(flag, True):
+        if settings.get(flag, DEFAULT_SETTINGS.get(flag, True)):
             for key, default in _PROVIDER_DEFAULTS.items():
                 if key.startswith(prefixes) and key not in providers:
                     providers[key] = default
@@ -597,24 +607,21 @@ def _enrich_rows_in_place(
                             df.attrs["_fundamentals"] = fund
                     except (RequestException, ValueError, KeyError) as e:
                         logger.debug("Fundamentals fetch failed for %s: %s", ticker, e)
+                enriched_settings = {
+                    **settings,
+                    **(global_data or {}),
+                    # Provider "_"-keys (flows, delivery, …) so
+                    # score_bar's institutional bonus applies in
+                    # phase-2 like fundamentals do via df.attrs.
+                    **{k: v for k, v in enriched.items() if k.startswith("_")},
+                }
                 try:
                     recomputed = _call_with_timeout(
                         lambda: compute_scores(
                             df,
                             timeframe=timeframe,
                             index_df=index_df,
-                            settings={
-                                **settings,
-                                **(global_data or {}),
-                                # Provider "_"-keys (flows, delivery, …) so
-                                # score_bar's institutional bonus applies in
-                                # phase-2 like fundamentals do via df.attrs.
-                                **{
-                                    k: v
-                                    for k, v in enriched.items()
-                                    if k.startswith("_")
-                                },
-                            },
+                            settings=enriched_settings,
                         ),
                         timeout=TICKER_TIMEOUT,
                     )
@@ -623,11 +630,23 @@ def _enrich_rows_in_place(
                     recomputed = None
                 if recomputed is not None and recomputed is not _TIMEOUT:
                     r.update(recomputed)
-                    # Weekly V4 rows carry their own entry logic — the daily
-                    # entry_signal recomputed above must not clobber it.
+                    # Weekly V4 rows carry their own entry logic — re-evaluate
+                    # against enriched fundamentals/flows instead of leaving an
+                    # ARMED row stuck below pre-enrichment score_threshold.
                     if "state" in r:
-                        r["entry_signal"] = r["state"] == "TRIGGERED"
-                        r["entry_missing"] = []
+                        from .backtest_v2 import scan_ticker_v4
+
+                        v4_fresh = _call_with_timeout(
+                            lambda: scan_ticker_v4(
+                                ticker, df, index_df, enriched_settings
+                            ),
+                            timeout=TICKER_TIMEOUT,
+                        )
+                        if isinstance(v4_fresh, dict):
+                            _apply_v4_fields(r, v4_fresh)
+                        else:
+                            r["entry_signal"] = r["state"] == "TRIGGERED"
+                            r["entry_missing"] = []
         except Exception as e:
             logger.info("Top enrichment failed for %s: %s", ticker, e)
         return r
@@ -1011,7 +1030,7 @@ class ScannerEngine:
         futures = {}
         ex = _DaemonThreadPoolExecutor(max_workers=1)
         try:
-            if settings.get("use_macro_data", True):
+            if settings.get("use_macro_data", False):
                 futures[ex.submit(_fetch_macro)] = "macro"
             # 30s cap — a slow/hung source must not stall the whole prepare
             # phase; completed results are kept, stragglers are abandoned.
@@ -1100,12 +1119,12 @@ class ScannerEngine:
         def _fetch_indian_market():
             from ..api.indian_market import fetch_indian_market_data
 
-            return fetch_indian_market_data(ticker)
+            return fetch_indian_market_data(ticker, include_week52=False)
 
         def _fetch_indian_fundamentals():
             from ..api.indian_fundamentals import fetch_indian_fundamentals
 
-            return fetch_indian_fundamentals(ticker)
+            return fetch_indian_fundamentals(ticker, include_valuation=False)
 
         def _fetch_market_lens():
             from ..api.market_lens import get_stock
@@ -1131,17 +1150,15 @@ class ScannerEngine:
                 congress_key=get_api_key("CONGRESS_API_KEY", api_config),
             )
 
-        # Launch all 6 providers in parallel
+        # Launch active per-ticker providers in parallel
         futures = {}
         _own_executor = executor is None
         if _own_executor:
-            # One slot per future (6 providers + shariah) — a fresh pool,
-            # so no queueing.
-            executor = ThreadPoolExecutor(max_workers=5 if is_us() else 7)
+            executor = ThreadPoolExecutor(max_workers=4 if is_us() else 6)
         try:
             if settings.get("use_market_sentiment", True):
                 futures[executor.submit(_fetch_sentiment)] = "sentiment"
-            if settings.get("use_social_sentiment", True):
+            if settings.get("use_social_sentiment", False):
                 futures[executor.submit(_fetch_social)] = "social"
             if not is_us():
                 if settings.get("use_indian_market", True):
@@ -1152,17 +1169,6 @@ class ScannerEngine:
                     futures[executor.submit(_fetch_market_lens)] = "mlens"
             if settings.get("use_insider_data", True):
                 futures[executor.submit(_fetch_insider)] = "insider"
-
-            # Category 20 (shariah) rides the same pool, submitted before
-            # the provider wait so it overlaps them instead of adding a
-            # serial 15s tail; its result is read after the loop below.
-            from ..api.premium_finance import fetch_shariah_data
-
-            shariah_fut = executor.submit(
-                fetch_shariah_data,
-                ticker,
-                api_key=get_api_key("HALAL_API_KEY", api_config),
-            )
 
             try:
                 for future in as_completed(futures, timeout=ENRICH_PROVIDER_TIMEOUT):
@@ -1194,13 +1200,6 @@ class ScannerEngine:
                                 enriched["_fii_net"] = fii_dii.fii_net
                                 enriched["_dii_net"] = fii_dii.dii_net
                                 enriched["_institutional_source"] = "nse"
-                            week52 = result.get("week52")
-                            if week52:
-                                enriched["_52w_position"] = week52.position_in_range
-                                enriched["_52w_pct_from_high"] = (
-                                    week52.pct_from_52w_high
-                                )
-                                enriched["_52w_source"] = "nse"
                         elif category == "india_fund":
                             trendlyne = result.get("trendlyne")
                             if trendlyne and trendlyne.promoter_holding:
@@ -1247,22 +1246,6 @@ class ScannerEngine:
                     ticker,
                     ENRICH_PROVIDER_TIMEOUT,
                 )
-
-            # ── Premium Finance (Category 20 - Shariah) — resolved from
-            # the future submitted above (overlapped with the providers).
-            try:
-                shariah = shariah_fut.result(timeout=ENRICH_PROVIDER_TIMEOUT)
-                if shariah:
-                    enriched["_is_shariah_compliant"] = shariah.is_shariah_compliant
-                    enriched["_shariah_source"] = "halal_terminal"
-            except (
-                RequestException,
-                ValueError,
-                KeyError,
-                AttributeError,
-                TimeoutError,
-            ) as e:
-                logger.debug("Shariah data fetch failed for %s: %s", ticker, e)
         finally:
             if _own_executor:
                 executor.shutdown(wait=False)

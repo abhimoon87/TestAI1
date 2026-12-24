@@ -154,11 +154,11 @@ DEFAULT_SETTINGS: ScannerSettings = {
     "market": "IN",
     # Provider toggles
     "use_market_sentiment": True,
-    "use_social_sentiment": True,
+    "use_social_sentiment": False,
     "use_indian_market": True,
     "use_indian_fundamentals": True,
     "use_insider_data": True,
-    "use_macro_data": True,
+    "use_macro_data": False,
     "use_market_lens": True,
     "ml_filter_sectors": "",
     "ml_filter_pe_max": 0.0,

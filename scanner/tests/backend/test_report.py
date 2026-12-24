@@ -1152,3 +1152,23 @@ class TestReportElegance:
         assert html.count("<circle") == 1  # endpoint dot
         bare = generate_html_report([_make_score_result()], fetch_news=False)
         assert 'class="grid"' not in bare  # no px_tail → no detail chart
+
+    def test_summary_escapes_top_ticker_and_uses_real_sectors(self):
+        html = generate_html_report(
+            [
+                _make_score_result(
+                    ticker="<img src=x>", total=95.0, _ml_sector="Tech"
+                )
+            ],
+            fetch_news=False,
+        )
+        assert "<img src=x>" not in html
+        assert "&lt;img src=x&gt;" in html
+        assert '<div class="sub">1 sectors</div>' in html
+
+        no_sector_html = generate_html_report(
+            [_make_score_result(ticker="UNKNOWNSYM1", total=80.0)],
+            fetch_news=False,
+            threshold=50.0,
+        )
+        assert '<div class="sub">1 passed</div>' in no_sector_html
