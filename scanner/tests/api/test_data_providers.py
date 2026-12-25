@@ -1060,6 +1060,7 @@ class TestCacheHealth:
         h = cache_health()
         assert h["last_prune"] != ""  # ISO stamp of the in-process prune
 
+
 class TestApiKeyPrecedence:
     """Env vars override api_config.json (README + load_api_config contract)."""
 
@@ -1098,7 +1099,9 @@ class TestBseScripCodeAndKeyedOhlcvFallbacks:
         mock_yf.Ticker.side_effect = fake_ticker
         with (
             patch.dict("sys.modules", {"yfinance": mock_yf}),
-            patch("scanner.api.symbol_fetcher.get_bse_scrip_code", return_value="500325"),
+            patch(
+                "scanner.api.symbol_fetcher.get_bse_scrip_code", return_value="500325"
+            ),
         ):
             df = _fetch_yfinance("BSETEST", "1y")
 
@@ -1213,9 +1216,7 @@ class TestBseScripCodeAndKeyedOhlcvFallbacks:
             patch.object(
                 dp_mod,
                 "_get_api_key",
-                side_effect=lambda k: (
-                    "av_key" if k == "ALPHA_VANTAGE_API_KEY" else ""
-                ),
+                side_effect=lambda k: "av_key" if k == "ALPHA_VANTAGE_API_KEY" else "",
             ),
             patch("requests.get", return_value=av_resp),
         ):
@@ -1294,9 +1295,7 @@ class TestBseScripCodeAndKeyedOhlcvFallbacks:
             patch.object(dp_mod, "_fetch_alphavantage_ohlcv", return_value=None),
             patch.object(dp_mod, "_fetch_marketlens_price", return_value=None),
         ):
-            got = provider.fetch_stock(
-                "RELIANCE", "1y", failed_providers=failed
-            )
+            got = provider.fetch_stock("RELIANCE", "1y", failed_providers=failed)
         dp_mod._reset_provider_rate_limits()
         assert got is None
         assert failed == ["eodhd"]
@@ -1339,9 +1338,7 @@ class TestBseScripCodeAndKeyedOhlcvFallbacks:
             patch.object(
                 dp_mod,
                 "_get_api_key",
-                side_effect=lambda k: (
-                    "av_key" if k == "ALPHA_VANTAGE_API_KEY" else ""
-                ),
+                side_effect=lambda k: "av_key" if k == "ALPHA_VANTAGE_API_KEY" else "",
             ),
             patch("requests.get", return_value=av_missing),
         ):
@@ -1366,3 +1363,18 @@ class TestBseScripCodeAndKeyedOhlcvFallbacks:
         now[0] += dp_mod._DAILY_QUOTA_COOLDOWN_SECONDS
         assert not dp_mod._provider_rate_limited("eodhd")
         dp_mod._reset_provider_rate_limits()
+
+
+def test_set_cached_batch_round_trips_multiple(tmp_path):
+    """Batch upsert stores all entries cleanly in one transaction."""
+    df1 = dp_mod._normalize_daily_index(_make_ohlcv(20))
+    df2 = dp_mod._normalize_daily_index(_make_ohlcv(25))
+    with patch("scanner.api.data_providers.CACHE_DIR", str(tmp_path)):
+        dp_mod._set_cached_batch(
+            [("AAA", "1y", "cache", df1), ("BBB", "1y", "cache", df2)],
+            normalized=True,
+        )
+        r1 = _get_cached("AAA", "1y", "cache")
+        r2 = _get_cached("BBB", "1y", "cache")
+    assert r1 is not None and len(r1) == 20
+    assert r2 is not None and len(r2) == 25

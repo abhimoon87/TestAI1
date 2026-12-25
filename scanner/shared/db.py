@@ -30,15 +30,15 @@ from pathlib import Path
 logger = logging.getLogger(__name__)
 
 SCHEMA_VERSION = 2
+
+
 # Migration steps for future schema bumps: {new_version: fn(conn)}. On bump,
 # add the step here AND update the CREATE script above — fresh dbs are built
 # from the script and stamped directly; only pre-existing dbs walk this map.
 def _migrate_v2_add_scan_market(conn: sqlite3.Connection) -> None:
     cols = {row[1] for row in conn.execute("PRAGMA table_info(scans)")}
     if "market" not in cols:
-        conn.execute(
-            "ALTER TABLE scans ADD COLUMN market TEXT NOT NULL DEFAULT 'IN'"
-        )
+        conn.execute("ALTER TABLE scans ADD COLUMN market TEXT NOT NULL DEFAULT 'IN'")
 
 
 _MIGRATIONS: dict[int, Callable[[sqlite3.Connection], None]] = {
@@ -91,6 +91,7 @@ def get_conn() -> sqlite3.Connection:
             conn = sqlite3.connect(path, isolation_level=None, check_same_thread=False)
             conn.row_factory = sqlite3.Row
             conn.execute("PRAGMA journal_mode=WAL")
+            conn.execute("PRAGMA synchronous=NORMAL")
             conn.execute("PRAGMA busy_timeout=5000")
             conn.execute("PRAGMA foreign_keys=ON")
             _conns[ident] = conn

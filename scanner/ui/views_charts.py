@@ -528,9 +528,11 @@ def build_candlestick_chart(
             )
         )
 
-    # ── Volume bars (bottom strip) ──────────────────────────────────
+    # ── Volume bars (batched into up/down Paths) ────────────────────
     if any(r[4] > 0 for r in rows):
         half_v = max(0.5, body_w / 2)
+        vol_up: list[Path.PathElement] = []
+        vol_dn: list[Path.PathElement] = []
         for i, (o, _h, _l, cl, vol) in enumerate(rows):
             if vol <= 0:
                 continue
@@ -538,52 +540,71 @@ def build_candlestick_chart(
             bh = (vol / vol_max) * vol_h
             y0 = vol_top + vol_h - bh
             y1 = vol_top + vol_h
-            col = up_c if cl >= o else dn_c
-            shapes.append(
-                Path(
-                    elements=[
-                        Path.MoveTo(cx - half_v, y0),
-                        Path.LineTo(cx + half_v, y0),
-                        Path.LineTo(cx + half_v, y1),
-                        Path.LineTo(cx - half_v, y1),
-                        Path.Close(),
-                    ],
-                    paint=ft.Paint(
-                        color=ft.Colors.with_opacity(0.32, col),
-                        style=ft.PaintingStyle.FILL,
-                    ),
-                )
+            target = vol_up if cl >= o else vol_dn
+            target.extend(
+                [
+                    Path.MoveTo(cx - half_v, y0),
+                    Path.LineTo(cx + half_v, y0),
+                    Path.LineTo(cx + half_v, y1),
+                    Path.LineTo(cx - half_v, y1),
+                    Path.Close(),
+                ]
             )
+        for elems, col in ((vol_up, up_c), (vol_dn, dn_c)):
+            if elems:
+                shapes.append(
+                    Path(
+                        elements=elems,
+                        paint=ft.Paint(
+                            color=ft.Colors.with_opacity(0.32, col),
+                            style=ft.PaintingStyle.FILL,
+                        ),
+                    )
+                )
 
-    # ── Candles (wicks + bodies) ────────────────────────────────────
+    # ── Candles (batched into up/down wick and body Paths) ──────────
     half_b = body_w / 2
+    wick_up: list[Path.PathElement] = []
+    wick_dn: list[Path.PathElement] = []
+    body_up: list[Path.PathElement] = []
+    body_dn: list[Path.PathElement] = []
     for i, (o, h, lo_v, cl, _vol) in enumerate(rows):
         cx = _x(i)
-        col = up_c if cl >= o else dn_c
-        shapes.append(
-            Path(
-                elements=[Path.MoveTo(cx, _y(h)), Path.LineTo(cx, _y(lo_v))],
-                paint=ft.Paint(
-                    color=col, stroke_width=1.0, style=ft.PaintingStyle.STROKE
-                ),
-            )
+        is_up = cl >= o
+        (wick_up if is_up else wick_dn).extend(
+            [Path.MoveTo(cx, _y(h)), Path.LineTo(cx, _y(lo_v))]
         )
         y_top = _y(max(o, cl))
         y_bot = _y(min(o, cl))
         if y_bot - y_top < 1.0:
             y_bot = y_top + 1.0
-        shapes.append(
-            Path(
-                elements=[
-                    Path.MoveTo(cx - half_b, y_top),
-                    Path.LineTo(cx + half_b, y_top),
-                    Path.LineTo(cx + half_b, y_bot),
-                    Path.LineTo(cx - half_b, y_bot),
-                    Path.Close(),
-                ],
-                paint=ft.Paint(color=col, style=ft.PaintingStyle.FILL),
-            )
+        (body_up if is_up else body_dn).extend(
+            [
+                Path.MoveTo(cx - half_b, y_top),
+                Path.LineTo(cx + half_b, y_top),
+                Path.LineTo(cx + half_b, y_bot),
+                Path.LineTo(cx - half_b, y_bot),
+                Path.Close(),
+            ]
         )
+    for elems, col in ((wick_up, up_c), (wick_dn, dn_c)):
+        if elems:
+            shapes.append(
+                Path(
+                    elements=elems,
+                    paint=ft.Paint(
+                        color=col, stroke_width=1.0, style=ft.PaintingStyle.STROKE
+                    ),
+                )
+            )
+    for elems, col in ((body_up, up_c), (body_dn, dn_c)):
+        if elems:
+            shapes.append(
+                Path(
+                    elements=elems,
+                    paint=ft.Paint(color=col, style=ft.PaintingStyle.FILL),
+                )
+            )
 
     # ── MA overlays ─────────────────────────────────────────────────
     if fast_vals:

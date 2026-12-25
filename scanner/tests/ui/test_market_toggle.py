@@ -113,6 +113,28 @@ def test_market_toggle_switches_defaults_labels_and_persists():
     assert store.load_settings()["market"] == "IN"
 
 
+def test_market_switch_restores_each_markets_saved_scan_without_wiping():
+    set_market("IN")
+    store.save_results([{"ticker": "RELIANCE", "total": 75.0}])
+    set_market("US")
+    store.save_results([{"ticker": "AAPL", "total": 68.0}])
+
+    set_market("IN")
+    app = _make_app()
+    app._build_ui()
+    app._restore_saved_results(store.load_results(market="IN"))
+    assert [r["ticker"] for r in app.all_results] == ["RELIANCE"]
+
+    app._on_market_change(SimpleNamespace(control=SimpleNamespace(selected=["US"])))
+    assert [r["ticker"] for r in app.all_results] == ["AAPL"]
+    assert app.clear_btn.disabled is False
+
+    app._on_market_change(SimpleNamespace(control=SimpleNamespace(selected=["IN"])))
+    assert [r["ticker"] for r in app.all_results] == ["RELIANCE"]
+    assert len(store.list_scans(market="US")) == 1
+    assert len(store.list_scans(market="IN")) == 1
+
+
 def test_market_snapshot_uses_active_market_indices(monkeypatch):
     app = _make_app()
     seen = []

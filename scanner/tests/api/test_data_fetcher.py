@@ -396,7 +396,7 @@ class TestBatchDownloadCache:
         mock_yf.download.side_effect = AssertionError("yfinance must not be called")
 
         with patch("scanner.api.data_fetcher._get_cached", side_effect=fake_get):
-            with patch("scanner.api.data_fetcher._set_cached") as mock_set:
+            with patch("scanner.api.data_fetcher._set_cached_batch") as mock_set:
                 with patch.dict("sys.modules", {"yfinance": mock_yf}):
                     result = fetch_batch_yfinance(["RELIANCE", "TCS"], period="1y")
 
@@ -412,14 +412,17 @@ class TestBatchDownloadCache:
         mock_yf.download.return_value = mock_data
         written = {}
 
-        def fake_set(ticker, period, provider, df):
-            written[ticker] = (period, df)
+        def fake_set(entries, *, normalized=False):
+            for ticker, period, _provider, df in entries:
+                written[ticker] = (period, df)
 
         with patch(
             "scanner.api.data_fetcher._get_cached",
             side_effect=lambda t, p, pr: cached.get(t),
         ):
-            with patch("scanner.api.data_fetcher._set_cached", side_effect=fake_set):
+            with patch(
+                "scanner.api.data_fetcher._set_cached_batch", side_effect=fake_set
+            ):
                 with patch.dict("sys.modules", {"yfinance": mock_yf}):
                     result = fetch_batch_yfinance(["RELIANCE", "TCS"], period="1y")
 
@@ -450,7 +453,7 @@ class TestBatchDownloadCache:
             "scanner.api.data_fetcher._get_cached",
             side_effect=lambda t, p, pr: cached.get(t),
         ):
-            with patch("scanner.api.data_fetcher._set_cached"):
+            with patch("scanner.api.data_fetcher._set_cached_batch"):
                 with patch.dict("sys.modules", {"yfinance": mock_yf}):
                     result = fetch_batch_yfinance(["RELIANCE"], period="1y")
 
@@ -471,7 +474,7 @@ class TestBatchDownloadCache:
         mock_yf.download.side_effect = AssertionError("yfinance must not be called")
 
         with patch("scanner.api.data_fetcher._get_cached", side_effect=fake_get):
-            with patch("scanner.api.data_fetcher._set_cached"):
+            with patch("scanner.api.data_fetcher._set_cached_batch"):
                 with patch.dict("sys.modules", {"yfinance": mock_yf}):
                     result = fetch_batch_yfinance(
                         ["RELIANCE"], period="2y", timeframe="W"
@@ -490,11 +493,13 @@ class TestBatchDownloadCache:
         mock_yf.download.return_value = mock_data
         written = {}
 
-        def fake_set(ticker, period, provider, df):
-            written[ticker] = df
+        def fake_set(entries, *, normalized=False):
+            written.update({ticker: df for ticker, _period, _provider, df in entries})
 
         with patch("scanner.api.data_fetcher._get_cached", return_value=None):
-            with patch("scanner.api.data_fetcher._set_cached", side_effect=fake_set):
+            with patch(
+                "scanner.api.data_fetcher._set_cached_batch", side_effect=fake_set
+            ):
                 with patch.dict("sys.modules", {"yfinance": mock_yf}):
                     result = fetch_batch_yfinance(["RELIANCE", "TCS"], period="1y")
 
@@ -1112,8 +1117,8 @@ class TestAbortableBatchDownload:
             release_chunk.wait(10)  # watchdog: never hang the suite
             return _make_yf_download_result(["RELIANCE.NS"], n=200)
 
-        def cache_write(*a, **kw):
-            cache_writes.append(1)
+        def cache_write(entries, **kw):
+            cache_writes.extend(entries)
             if len(cache_writes) >= 2:  # both AAA and BBB got cached
                 cache_done.set()
 
@@ -1132,7 +1137,7 @@ class TestAbortableBatchDownload:
                 "scanner.api.data_fetcher._get_provider", return_value=MagicMock()
             ):
                 with patch(
-                    "scanner.api.data_fetcher._set_cached",
+                    "scanner.api.data_fetcher._set_cached_batch",
                     side_effect=cache_write,
                 ):
                     result = fetch_batch_yfinance(
@@ -1150,43 +1155,32 @@ class TestAbortableBatchDownload:
                         assert cache_done.wait(10)
 
     def test_cancel_between_batches_stops_scheduling(self):
-        """Cancel fired between outer batches must not schedule further ones."""
-        # 9 chunks of 200 -> two outer batches (8 + 1)
+        """Cancel fired mid-stream must not schedule the queued 9th chunk."""
+        # 9 chunks of 200 -> 8 in flight initially, 1 queued
         tickers = [f"T{i}" for i in range((MAX_PARALLEL_CHUNKS + 1) * CHUNK)]
         calls = {"n": 0}
+        lock = threading.Lock()
         cancel_event = threading.Event()
 
         def counting_download(*a, **kw):
-            calls["n"] += 1
+            with lock:
+                calls["n"] += 1
+                cancel_event.set()
             return _make_yf_download_result(["T0.NS"], n=200, force_multi=True)
 
         mock_yf = MagicMock()
         mock_yf.download.side_effect = counting_download
 
-        real_sleep = time.sleep
-        fired = {"done": False}
-
-        def sleep_then_cancel(secs):
-            real_sleep(secs)
-            if not fired["done"]:
-                fired["done"] = True
-                cancel_event.set()  # cancel lands between batch 1 and batch 2
-
-        with patch.dict("sys.modules", {"yfinance": mock_yf}):
-            with patch(
-                "scanner.api.data_fetcher._get_provider", return_value=MagicMock()
-            ):
-                with patch(
-                    "scanner.api.data_fetcher.time.sleep", side_effect=sleep_then_cancel
-                ):
-                    result = fetch_batch_yfinance(
-                        tickers, period="1y", cancel_event=cancel_event
-                    )
+        with (
+            patch.dict("sys.modules", {"yfinance": mock_yf}),
+            patch("scanner.api.data_fetcher._get_provider", return_value=MagicMock()),
+            patch("scanner.api.data_fetcher._set_cached_batch"),
+        ):
+            fetch_batch_yfinance(tickers, period="1y", cancel_event=cancel_event)
 
         assert (
-            calls["n"] == MAX_PARALLEL_CHUNKS
-        )  # batch 1 only — batch 2 never scheduled
-        assert "T0" in result
+            calls["n"] <= MAX_PARALLEL_CHUNKS
+        )  # queued 9th chunk never scheduled after cancel
 
 
 class TestStreamYieldsPerChunk:
@@ -1469,7 +1463,7 @@ class TestBseBoPass:
         with (
             patch.dict("sys.modules", {"yfinance": mock_yf}),
             patch("scanner.api.data_fetcher._get_cached", return_value=None),
-            patch("scanner.api.data_fetcher._set_cached"),
+            patch("scanner.api.data_fetcher._set_cached_batch"),
             patch("scanner.api.data_fetcher._nse_membership_set") as mock_membership,
             patch("scanner.api.data_fetcher.time.sleep"),
             patch("scanner.api.data_fetcher._get_provider", return_value=MagicMock()),
@@ -1503,7 +1497,7 @@ class TestBseBoPass:
         with (
             patch.dict("sys.modules", {"yfinance": mock_yf}),
             patch("scanner.api.data_fetcher._get_cached", return_value=None),
-            patch("scanner.api.data_fetcher._set_cached"),
+            patch("scanner.api.data_fetcher._set_cached_batch"),
             patch("scanner.api.data_fetcher.time.sleep"),
             patch(
                 "scanner.api.symbol_fetcher.get_bse_scrip_codes",

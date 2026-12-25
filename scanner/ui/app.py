@@ -908,9 +908,10 @@ class ScannerApp(
         except Exception:
             logger.info("Market UI sync failed", exc_info=True)
         try:
-            self._clear_results(update=False)
+            self._clear_results(update=False, persist=False)
+            self._restore_market_results(code)
         except Exception:
-            logger.info("Clearing results on market switch failed", exc_info=True)
+            logger.info("Switching market results failed", exc_info=True)
         self._log(f"Market switched to {p.label}")
         warm = getattr(self, "_warm_market", None)
         if warm is not None:
@@ -1479,7 +1480,20 @@ class ScannerApp(
         if hasattr(self, "_chart_attempted"):
             self._chart_attempted.clear()
 
-    def _clear_results(self, e=None, *, update: bool = True):
+    def _restore_market_results(self, market_code: str) -> None:
+        """Restore the latest non-empty saved scan for ``market_code``, if any."""
+        from ..backend.settings_store import list_scans, load_results
+
+        latest = list_scans(limit=1, market=market_code)
+        if not latest:
+            return
+        rows = load_results(scan_id=latest[0]["id"], market=market_code)
+        if rows:
+            self._restore_saved_results(rows)
+
+    def _clear_results(
+        self, e=None, *, update: bool = True, persist: bool = True
+    ):
         with self._results_lock:
             self.results = []
             self.all_results = []
@@ -1519,7 +1533,8 @@ class ScannerApp(
         self.csv_btn.disabled = True
         self.clear_btn.disabled = True
         self._log("Results cleared")
-        self._persist_results_bg([])
+        if persist:
+            self._persist_results_bg([])
         if update:
             self.page.update()
 

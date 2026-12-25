@@ -184,7 +184,9 @@ class TestBuildCandlestickChart:
 
         c = THEMES["dark"]
         df = _sample_ohlcv(20)
-        fast = pd.Series([np.nan, np.nan, *df["close"].iloc[2:].tolist()], index=df.index)
+        fast = pd.Series(
+            [np.nan, np.nan, *df["close"].iloc[2:].tolist()], index=df.index
+        )
         slow = df["close"].rolling(5).mean()
         w = build_candlestick_chart(
             df,
@@ -197,10 +199,12 @@ class TestBuildCandlestickChart:
         canvas = next(x for x in w.content.controls if isinstance(x, Canvas))
         texts = {x.value for x in w.content.controls if isinstance(x, ft.Text)}
         assert "POC" in texts
-        assert all(isinstance(s, CanvasPath) and s.paint is not None for s in canvas.shapes)
+        assert all(
+            isinstance(s, CanvasPath) and s.paint is not None for s in canvas.shapes
+        )
         assert any(s.paint.stroke_dash_pattern for s in canvas.shapes)
-        # 5 gridlines + 20 vol bars + 20 wicks + 20 bodies + 2 MAs + 1 POC = 68 paths
-        assert len(canvas.shapes) >= 60
+        # Batched: 5 gridlines + 2 vol + 2 wicks + 2 bodies + 2 MAs + 1 POC = 14 paths
+        assert 10 <= len(canvas.shapes) <= 16
 
     def test_handles_flat_prices_and_zero_volume(self):
         c = THEMES["dark"]

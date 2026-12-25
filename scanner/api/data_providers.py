@@ -360,6 +360,24 @@ def _upsert_price_row(key: str, payload: bytes, expires: float) -> None:
     )
 
 
+def _upsert_price_rows(rows: list[tuple[str, bytes, float]]) -> None:
+    if not rows:
+        return
+    conn = db.get_conn()
+    conn.execute("BEGIN")
+    try:
+        conn.executemany(
+            "INSERT INTO price_cache (cache_key, payload, expires) VALUES (?, ?, ?)"
+            " ON CONFLICT (cache_key)"
+            " DO UPDATE SET payload = excluded.payload, expires = excluded.expires",
+            rows,
+        )
+        conn.execute("COMMIT")
+    except BaseException:
+        conn.execute("ROLLBACK")
+        raise
+
+
 def _store_price_row(key: str, df: pd.DataFrame, expires: float) -> None:
     """Serialize the frame as parquet bytes and upsert the db row."""
     _upsert_price_row(key, _encode_price_blob(df), expires)
@@ -386,14 +404,22 @@ def _get_cached(ticker: str, period: str, provider: str) -> pd.DataFrame | None:
     return None
 
 
-def _set_cached(ticker: str, period: str, provider: str, df: pd.DataFrame):
+def _set_cached(
+    ticker: str,
+    period: str,
+    provider: str,
+    df: pd.DataFrame,
+    *,
+    normalized: bool = False,
+):
     """Store data in the price cache (db BLOB with a CACHE_TTL_HOURS expiry)."""
     key = _cache_key(ticker, period, provider)
     try:
         # Normalize + parquet-encode outside the write lock — 8 chunk
         # threads write here and the encode dwarfs the upsert; only the
         # db write needs serializing.
-        payload = _encode_price_blob(_normalize_daily_index(df))
+        src = df if normalized else _normalize_daily_index(df)
+        payload = _encode_price_blob(src)
         expires = time.time() + CACHE_TTL_HOURS * 3600
     except Exception as e:
         logger.debug("Cache write failed for %s: %s", ticker, e)
@@ -403,6 +429,33 @@ def _set_cached(ticker: str, period: str, provider: str, df: pd.DataFrame):
             _upsert_price_row(key, payload, expires)
         except Exception as e:
             logger.debug("Cache write failed for %s: %s", ticker, e)
+
+
+def _set_cached_batch(
+    entries: list[tuple[str, str, str, pd.DataFrame]],
+    *,
+    normalized: bool = False,
+) -> None:
+    """Encode and upsert a chunk of price-cache entries in one SQLite transaction."""
+    if not entries:
+        return
+    expires = time.time() + CACHE_TTL_HOURS * 3600
+    rows: list[tuple[str, bytes, float]] = []
+    for ticker, period, provider, df in entries:
+        try:
+            src = df if normalized else _normalize_daily_index(df)
+            rows.append(
+                (_cache_key(ticker, period, provider), _encode_price_blob(src), expires)
+            )
+        except Exception as e:
+            logger.debug("Cache write failed for %s: %s", ticker, e)
+    if not rows:
+        return
+    with _CACHE_WRITE_LOCK:
+        try:
+            _upsert_price_rows(rows)
+        except Exception as e:
+            logger.debug("Batch cache write failed (%d rows): %s", len(rows), e)
 
 
 # ══════════════════════════════════════════════════════════════════════════════
@@ -895,9 +948,7 @@ def _fetch_twelvedata(
             resp.raise_for_status()
             payload = resp.json()
             if not isinstance(payload, dict):
-                failure = ProviderFetchError(
-                    f"twelvedata unexpected payload for {sym}"
-                )
+                failure = ProviderFetchError(f"twelvedata unexpected payload for {sym}")
                 continue
             if payload.get("code") == 429:
                 _trip_provider_rate_limit("twelvedata")
@@ -911,9 +962,7 @@ def _fetch_twelvedata(
                 continue
             values = payload.get("values")
             if not isinstance(values, list):
-                failure = ProviderFetchError(
-                    f"twelvedata unexpected payload for {sym}"
-                )
+                failure = ProviderFetchError(f"twelvedata unexpected payload for {sym}")
                 continue
             if not values:
                 continue
@@ -1062,9 +1111,7 @@ def _fetch_alphavantage_ohlcv(
                 )
                 continue
             if "Information" in payload:
-                _trip_provider_rate_limit(
-                    "alphavantage", _DAILY_QUOTA_COOLDOWN_SECONDS
-                )
+                _trip_provider_rate_limit("alphavantage", _DAILY_QUOTA_COOLDOWN_SECONDS)
                 return None
             if "Note" in payload:
                 _trip_provider_rate_limit("alphavantage")
@@ -1540,9 +1587,7 @@ class DataProvider:
             ("yfinance", lambda: _fetch_yfinance(ticker, period)),
             (
                 "twelvedata",
-                lambda: _fetch_twelvedata(
-                    ticker, period, timeout_cap=provider_timeout
-                ),
+                lambda: _fetch_twelvedata(ticker, period, timeout_cap=provider_timeout),
             ),
             (
                 "alphavantage",
@@ -1563,7 +1608,9 @@ class DataProvider:
                     lambda: _fetch_eodhd(ticker, period, timeout_cap=provider_timeout),
                 ),
             ]
-            providers.append(("marketlens", lambda: _fetch_marketlens_price(ticker, period)))
+            providers.append(
+                ("marketlens", lambda: _fetch_marketlens_price(ticker, period))
+            )
 
         for name, fetch_fn in providers:
             if name in skip:

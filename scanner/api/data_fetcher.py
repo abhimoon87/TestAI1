@@ -77,7 +77,7 @@ class _DaemonThreadPoolExecutor(ThreadPoolExecutor):
 from .data_providers import (
     DataProvider,
     _get_cached,
-    _set_cached,
+    _set_cached_batch,
 )
 
 
@@ -275,7 +275,6 @@ def fetch_fundamentals(
 
 CHUNK = 200  # ~200 * 8 chars avg + commas ≈ 1.6k URL < 8k limit; safe for Yahoo
 MAX_PARALLEL_CHUNKS = 8  # parallel chunk downloads — 8×200 = 1600 tickers in flight
-SLEEP_BETWEEN_BATCH = 0.3  # throttle between parallel batches to avoid 429
 FALLBACK_WORKERS = (
     8  # per-ticker fallback threads — doubled from 4 to cut the ~105s cold
     # fallback pass; drop back to 4 if NSE rate-limits the chain
@@ -949,6 +948,7 @@ def fetch_batch_yfinance_stream(
                 set(data.columns.get_level_values(0)) if multi_idx else set()
             )
             single = len(to_download) == 1
+            to_cache: list[tuple[str, str, str, pd.DataFrame]] = []
             for yf_ticker, orig_ticker in ticker_map.items():
                 try:
                     if single and not multi_idx:
@@ -970,15 +970,15 @@ def fetch_batch_yfinance_stream(
                         df = resample_ohlcv(df, timeframe)
                     if df is not None and len(df) >= 50:
                         chunk_results[orig_ticker] = df
-                        try:
-                            _set_cached(orig_ticker, download_period, "cache", daily)
-                        except Exception as e:
-                            logger.info(
-                                "Batch cache write failed for %s: %s", orig_ticker, e
-                            )
+                        to_cache.append((orig_ticker, download_period, "cache", daily))
                 except Exception as e:
                     logger.info("Skipping %s in chunk %d: %s", orig_ticker, ci, e)
                     continue
+            if to_cache:
+                try:
+                    _set_cached_batch(to_cache, normalized=True)
+                except Exception as e:
+                    logger.info("Batch cache write failed for chunk %d: %s", ci, e)
             logger.info(
                 "Chunk %d/%d done: %d tickers", ci, len(chunks), len(chunk_results)
             )
@@ -986,70 +986,62 @@ def fetch_batch_yfinance_stream(
 
         cumulative = 0
         t_ns = time.monotonic()
-        for batch_start in range(0, len(chunks), MAX_PARALLEL_CHUNKS):
+        # Continuous sliding window of MAX_PARALLEL_CHUNKS in-flight downloads:
+        # avoids stalling 7 idle workers behind the slowest chunk in a wave.
+        next_idx = 0
+        cancelled_all = False
+        executor = _DaemonThreadPoolExecutor(
+            max_workers=max(1, min(len(chunks), MAX_PARALLEL_CHUNKS))
+        )
+        future_to_ci: dict = {}
+        pending: set = set()
+        while next_idx < len(chunks) and len(pending) < MAX_PARALLEL_CHUNKS:
+            ci = next_idx + 1
+            fut = executor.submit(_fetch_chunk, chunks[next_idx], ci)
+            future_to_ci[fut] = ci
+            pending.add(fut)
+            next_idx += 1
+        while pending:
             if cancel_event is not None and cancel_event.is_set():
-                logger.info("Batch download cancelled between batches")
+                executor.shutdown(wait=False, cancel_futures=True)
+                cancelled_all = True
+                logger.info("Batch download cancelled — dropping in-flight chunks")
                 break
-            batch = chunks[batch_start : batch_start + MAX_PARALLEL_CHUNKS]
-            batch_indices = list(range(batch_start + 1, batch_start + len(batch) + 1))
-            batch_results: dict = {}
-            cancelled_batch = False
-            executor = _DaemonThreadPoolExecutor(max_workers=len(batch))
-            future_to_ci = {
-                executor.submit(_fetch_chunk, chunk, ci): ci
-                for chunk, ci in zip(batch, batch_indices, strict=True)
-            }
-            pending = set(future_to_ci)
-            while pending:
-                if cancel_event is not None and cancel_event.is_set():
-                    executor.shutdown(wait=False, cancel_futures=True)
-                    cancelled_batch = True
-                    logger.info("Batch download cancelled — dropping in-flight chunks")
-                    break
-                # Poll every 0.5s instead of blocking on as_completed — lets
-                # Stop return promptly even while chunks are mid-download.
-                completed, pending = wait(
-                    pending, timeout=0.5, return_when=FIRST_COMPLETED
-                )
-                if not completed:
+            # Poll every 0.5s instead of blocking on as_completed — lets
+            # Stop return promptly even while chunks are mid-download.
+            completed, pending = wait(pending, timeout=0.5, return_when=FIRST_COMPLETED)
+            if not completed:
+                continue
+            for future in completed:
+                ci = future_to_ci[future]
+                try:
+                    chunk_res = future.result()
+                except Exception as e:
+                    logger.warning("Chunk %d failed in parallel batch: %s", ci, e)
+                    chunk_res = None
+                if next_idx < len(chunks) and not (
+                    cancel_event is not None and cancel_event.is_set()
+                ):
+                    next_ci = next_idx + 1
+                    nfut = executor.submit(_fetch_chunk, chunks[next_idx], next_ci)
+                    future_to_ci[nfut] = next_ci
+                    pending.add(nfut)
+                    next_idx += 1
+                if not chunk_res:
                     continue
-                for future in completed:
-                    ci = future_to_ci[future]
-                    try:
-                        chunk_res = future.result()
-                    except Exception as e:
-                        logger.warning("Chunk %d failed in parallel batch: %s", ci, e)
-                        continue
-                    if not chunk_res:
-                        continue
-                    # Stream each chunk the moment it lands instead of waiting
-                    # for the whole group: first paint after the fastest chunk
-                    # rather than the slowest one. Already-yielded chunks are
-                    # unaffected by a later cancel (same data as before, earlier).
-                    batch_results.update(chunk_res)
-                    cumulative += len(chunk_res)
-                    seen_tickers.update(chunk_res)
-                    logger.info(
-                        "Chunk %d/%d streamed: %d tickers (%d/%d cumulative)",
-                        ci,
-                        len(chunks),
-                        len(chunk_res),
-                        cumulative,
-                        total,
-                    )
-                    yield dict(chunk_res)
-            if not cancelled_batch:
-                executor.shutdown(wait=True)
-            logger.info(
-                "Batch %d/%d done: %d this batch, %d/%d cumulative",
-                (batch_start // MAX_PARALLEL_CHUNKS) + 1,
-                (len(chunks) + MAX_PARALLEL_CHUNKS - 1) // MAX_PARALLEL_CHUNKS,
-                len(batch_results),
-                cumulative,
-                total,
-            )
-            if batch_start + MAX_PARALLEL_CHUNKS < len(chunks):
-                time.sleep(SLEEP_BETWEEN_BATCH)
+                cumulative += len(chunk_res)
+                seen_tickers.update(chunk_res)
+                logger.info(
+                    "Chunk %d/%d streamed: %d tickers (%d/%d cumulative)",
+                    ci,
+                    len(chunks),
+                    len(chunk_res),
+                    cumulative,
+                    total,
+                )
+                yield dict(chunk_res)
+        if not cancelled_all:
+            executor.shutdown(wait=True)
 
         # Wall time includes consumer scoring while this generator is
         # suspended at a yield — compare with phase=stream score= for the
@@ -1064,9 +1056,7 @@ def fetch_batch_yfinance_stream(
         ):
             if not targets:
                 return
-            bo_chunks = [
-                targets[i : i + CHUNK] for i in range(0, len(targets), CHUNK)
-            ]
+            bo_chunks = [targets[i : i + CHUNK] for i in range(0, len(targets), CHUNK)]
             t_wave = time.monotonic()
             logger.info(
                 "%s: %d tickers — retrying in %d chunk(s)",
@@ -1104,7 +1094,9 @@ def fetch_batch_yfinance_stream(
                         yield dict(bo_res)
             else:
                 executor.shutdown(wait=True)
-            logger.info("phase_section=%s elapsed=%.1fs", section, time.monotonic() - t_wave)
+            logger.info(
+                "phase_section=%s elapsed=%.1fs", section, time.monotonic() - t_wave
+            )
 
         if not is_us():
             # ── BSE .BO pass: names the .NS pass missed get a retry via
