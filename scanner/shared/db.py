@@ -67,7 +67,10 @@ def set_db_path(path: str | None) -> None:
     with _lock:
         _db_path = str(path) if path else None
         _bootstrapped.clear()
-        for conn in _conns.values():
+        # Only close the caller's handle; closing another thread's live
+        # sqlite3 connection causes access violations on Windows.
+        conn = _conns.pop(threading.get_ident(), None)
+        if conn is not None:
             try:
                 conn.close()
             except Exception:

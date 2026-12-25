@@ -885,6 +885,25 @@ class LayoutViewMixin:
             style=menu_style,
             tooltip="Show or hide optional columns",
         )
+        self.open_watchlist_btn = ft.TextButton(
+            content=ft.Row(
+                [
+                    ft.Icon(
+                        ft.Icons.PLAYLIST_ADD_CHECK_ROUNDED,
+                        size=15,
+                        color=c["cyan"],
+                    ),
+                    ft.Text("Open WatchList", size=11, color=c["cyan"]),
+                ],
+                spacing=4,
+                vertical_alignment=ft.CrossAxisAlignment.CENTER,
+            ),
+            tooltip="Open selected stocks in OpenBar WatchList",
+            on_click=self._open_watchlist_in_openbar,
+            style=ft.ButtonStyle(
+                padding=_padding_only(left=6, right=6, top=2, bottom=2)
+            ),
+        )
         self.section_header = ft.Container(
             content=ft.Row(
                 controls=[
@@ -906,6 +925,8 @@ class LayoutViewMixin:
                     self.density_menu,
                     ft.Container(width=8),
                     self.columns_menu,
+                    ft.Container(width=8),
+                    self.open_watchlist_btn,
                     ft.Container(expand=True),
                     self.scan_inline_label,
                     ft.Container(width=10),
@@ -1128,7 +1149,9 @@ class LayoutViewMixin:
                 padding=_padding_only(left=10, right=10, top=5, bottom=5),
                 shadow=_card_shadow(),
             )
-            val_labelpill.on_hover = lambda e, p=val_labelpill: self._on_card_hover(e, p)
+            val_labelpill.on_hover = lambda e, p=val_labelpill: self._on_card_hover(
+                e, p
+            )
             pills.append(val_labelpill)
         return ft.Row(
             pills, spacing=16, vertical_alignment=ft.CrossAxisAlignment.CENTER

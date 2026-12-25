@@ -19,6 +19,7 @@ from scanner.api.openbar_client import (
     map_timeframe,
     open_chart,
     open_or_launch_chart,
+    open_watchlist_in_openbar,
     sync_ma_indicator,
 )
 
@@ -230,3 +231,125 @@ def test_open_or_launch_missing_exe_returns_error(tmp_path):
         )
     assert ok is False
     assert "not found" in msg.lower()
+
+
+def test_configure_openbar_settings_appends_unique_watch(tmp_path):
+    cfg_file = tmp_path / "settings.json"
+    cfg_file.write_text(
+        json.dumps(
+            {
+                "Watch": ["BTCUSDT", "US:HII", " us:hii ", "BTCUSDT"],
+                "ActiveDeck": "Custom",
+            }
+        ),
+        encoding="utf-8",
+    )
+    added = configure_openbar_settings(
+        tmp_path,
+        "US:FTNT",
+        "1w",
+        add_watch=["us:hii", "US:FTNT", "US:LSCC", " US:FTNT "],
+    )
+    saved = json.loads(cfg_file.read_text(encoding="utf-8"))
+    assert added == 2
+    assert saved["Watch"] == ["BTCUSDT", "US:HII", "US:FTNT", "US:LSCC"]
+    assert saved["ActiveDeck"] == ""
+    assert saved["Symbol"] == "US:FTNT"
+
+
+def test_open_watchlist_skips_restart_when_all_already_present(tmp_path):
+    fake_exe = tmp_path / "OpenBar.exe"
+    fake_exe.write_bytes(b"")
+    with (
+        patch(
+            "scanner.api.openbar_client._get_state",
+            return_value={"symbol": "BTCUSDT", "watchlist": ["US:HII", "US:FTNT"]},
+        ),
+        patch("scanner.api.openbar_client._stop_openbar") as mock_stop,
+        patch("scanner.api.openbar_client._launch_openbar") as mock_launch,
+        patch("scanner.api.openbar_client.open_chart") as mock_open,
+    ):
+        ok, msg = open_watchlist_in_openbar(
+            DEFAULT_OPENBAR_URL,
+            ["us:hii", "US:FTNT"],
+            "W",
+            exe_path=fake_exe,
+            config_dir=tmp_path,
+        )
+    assert ok is True
+    assert "all 2 already in list" in msg
+    mock_stop.assert_not_called()
+    mock_launch.assert_not_called()
+    mock_open.assert_called_once_with(DEFAULT_OPENBAR_URL, "us:hii", "W")
+
+
+def test_open_watchlist_restarts_running_openbar_and_writes_watch(tmp_path):
+    fake_exe = tmp_path / "OpenBar.exe"
+    fake_exe.write_bytes(b"")
+    # 1: initially running, 2: stopped after taskkill, 3: running after relaunch
+    states = [{"symbol": "BTCUSDT"}, None, {"symbol": "US:HII", "interval": "1w"}]
+    with (
+        patch("scanner.api.openbar_client._get_state", side_effect=states),
+        patch("scanner.api.openbar_client._stop_openbar") as mock_stop,
+        patch("scanner.api.openbar_client._launch_openbar") as mock_launch,
+        patch("scanner.api.openbar_client.time.sleep"),
+    ):
+        ok, msg = open_watchlist_in_openbar(
+            DEFAULT_OPENBAR_URL,
+            ["US:HII", "US:FTNT", "US:HII"],
+            "W",
+            fast_ma=("HMA", 18),
+            slow_ma=("EMA", 44),
+            exe_path=fake_exe,
+            config_dir=tmp_path,
+            launch_wait_s=2.0,
+        )
+    assert ok is True
+    assert "2 stock(s)" in msg
+    mock_stop.assert_called_once_with("OpenBar.exe")
+    mock_launch.assert_called_once_with(fake_exe)
+    saved = json.loads((tmp_path / "settings.json").read_text(encoding="utf-8"))
+    assert saved["Watch"] == ["US:HII", "US:FTNT"]
+    assert saved["Symbol"] == "US:HII"
+    assert saved["Interval"] == "1w"
+    assert saved["Indicators"] == [{"ID": 1, "Kind": MA_INDICATOR_KIND}]
+    assert not list(tmp_path.glob("*.tmp"))
+
+
+def test_open_watchlist_when_stopped_launches_without_stop(tmp_path):
+    fake_exe = tmp_path / "OpenBar.exe"
+    fake_exe.write_bytes(b"")
+    states = [None, {"symbol": "US:HII", "interval": "1d"}]
+    with (
+        patch("scanner.api.openbar_client._get_state", side_effect=states),
+        patch("scanner.api.openbar_client._stop_openbar") as mock_stop,
+        patch("scanner.api.openbar_client._launch_openbar") as mock_launch,
+    ):
+        ok, msg = open_watchlist_in_openbar(
+            DEFAULT_OPENBAR_URL,
+            ["US:HII"],
+            "D",
+            exe_path=fake_exe,
+            config_dir=tmp_path,
+            launch_wait_s=2.0,
+        )
+    assert ok is True
+    assert "1 stock(s) added" in msg
+    mock_stop.assert_not_called()
+    mock_launch.assert_called_once_with(fake_exe)
+
+
+def test_configure_openbar_settings_refuses_corrupt_json(tmp_path):
+    cfg_file = tmp_path / "settings.json"
+    cfg_file.write_text("{corrupt", encoding="utf-8")
+    with pytest.raises(OSError, match="Cannot read OpenBar settings.json"):
+        configure_openbar_settings(tmp_path, "US:HII", "1d", add_watch=["US:HII"])
+    assert cfg_file.read_text(encoding="utf-8") == "{corrupt"
+
+
+def test_open_watchlist_empty_selection_returns_error(tmp_path):
+    ok, msg = open_watchlist_in_openbar(
+        DEFAULT_OPENBAR_URL, [], "D", config_dir=tmp_path
+    )
+    assert ok is False
+    assert "select at least one" in msg.lower()

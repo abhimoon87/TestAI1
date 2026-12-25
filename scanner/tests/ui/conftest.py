@@ -109,6 +109,7 @@ def make_app():
     app._chart_attempted = set()
     app._chart_dfs = {}
     app._chart_range = "6M"
+    app._watchlist_selected = set()
     app.filter_text = ""
     app.sort_col = None
     app.sort_reverse = False

@@ -118,7 +118,9 @@ class TestDetailChartAndOpenBar:
             return_value=_sample_df(30),
         ):
             app._start_chart_load("RELIANCE")
-            assert wait_until(lambda: app._chart_cache_key("RELIANCE") in app._chart_dfs)
+            assert wait_until(
+                lambda: app._chart_cache_key("RELIANCE") in app._chart_dfs
+            )
         assert renders == []
 
     def test_openbar_button_hidden_by_default_and_shown_when_enabled(self):
@@ -196,3 +198,63 @@ class TestDetailChartAndOpenBar:
         app._open_in_openbar = lambda t: called.append(t)
         btns_resync[0].on_click(None)
         assert called == ["HII"]
+
+    def test_watchlist_checkbox_and_open_watchlist_action(self):
+        app = _make_app()
+        c = app.theme_colors
+        app.open_watchlist_btn = ft.TextButton(
+            content=ft.Row([ft.Text("Open WatchList", size=11)])
+        )
+        app.results = [_row("TKO"), _row("HII")]
+        app._sentiment_badge = lambda r, colors: None
+        app._copy_ticker_button = lambda t, colors: ft.IconButton(
+            icon=ft.Icons.CONTENT_COPY, tooltip=f"Copy {t}"
+        )
+        grid_row = app._create_row_controls(_row("HII"), 1, c, c["card"], 50)
+        rank_inner = grid_row.content.controls[0].content
+        cb = next(
+            k
+            for k in rank_inner.controls
+            if isinstance(k, ft.Checkbox) and k.data == "watchlist"
+        )
+        assert cb.tooltip == "Add HII to WatchList"
+        assert cb.value is False
+
+        # Check HII and TKO → button count updates
+        cb.value = True
+        cb.on_change(None)
+        app._toggle_watchlist_ticker("TKO", True)
+        assert app._watchlist_selected == {"HII", "TKO"}
+        assert app.open_watchlist_btn.content.controls[0].value == "Open WatchList (2)"
+
+        # Empty selection warns without launching
+        toasts = []
+        app._toast = lambda msg, kind="info": toasts.append((msg, kind))
+        app._watchlist_selected.clear()
+        app._open_watchlist_in_openbar()
+        assert toasts[-1][1] == "warning"
+
+        # Populated selection preserves displayed order (TKO before HII)
+        app._watchlist_selected = {"HII", "TKO"}
+        with patch(
+            "scanner.api.openbar_client.open_watchlist_in_openbar",
+            return_value=(True, "Opened OpenBar WatchList (2 stock(s) added)"),
+        ) as mock_wl:
+            app._open_watchlist_in_openbar()
+            assert wait_until(lambda: len(toasts) == 2)
+        assert mock_wl.call_args.args[1] == ["NSE:TKO", "NSE:HII"]
+        assert toasts[-1] == ("Opened OpenBar WatchList (2 stock(s) added)", "success")
+
+    def test_clear_selection_and_charts_resets_state(self):
+        app = _make_app()
+        app.open_watchlist_btn = ft.TextButton(
+            content=ft.Row([ft.Text("Open WatchList (2)", size=11)])
+        )
+        app._watchlist_selected = {"HII", "TKO"}
+        app._chart_dfs[("HII", "1y", "D")] = _sample_df(20)
+        app._chart_attempted.add("HII")
+        app._clear_selection_and_charts()
+        assert app._watchlist_selected == set()
+        assert app._chart_dfs == {}
+        assert app._chart_attempted == set()
+        assert app.open_watchlist_btn.content.controls[0].value == "Open WatchList"

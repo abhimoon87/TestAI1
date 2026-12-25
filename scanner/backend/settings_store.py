@@ -429,7 +429,10 @@ def _sync_market_defaults(settings: dict) -> None:
 
     p = profile(settings.get("market", "IN"))
     if settings.get("index_symbol") in ("NSEI", "^NSEI", "GSPC", "^GSPC"):
-        if settings["index_symbol"] not in (p.default_index_symbol, f"^{p.default_index_symbol}"):
+        if settings["index_symbol"] not in (
+            p.default_index_symbol,
+            f"^{p.default_index_symbol}",
+        ):
             settings["index_symbol"] = p.default_index_symbol
     uni = settings.get("universe")
     if not uni or uni not in UNIVERSES:

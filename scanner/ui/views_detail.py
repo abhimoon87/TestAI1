@@ -220,9 +220,7 @@ class DetailViewMixin:
         def _flow_tile(label, key):
             if flow:
                 total, recent = flow_window_pcts(flow, key)
-                return self._inst_tile(
-                    label, fmt_cr(flow[0][key]), total, recent, c
-                )
+                return self._inst_tile(label, fmt_cr(flow[0][key]), total, recent, c)
             return self._inst_tile(label, pending, None, None, c, state=state)
 
         def _pct_tile(label, key, snap_pct=None, flow_key=None, marker_key=None):
@@ -340,8 +338,10 @@ class DetailViewMixin:
         if getattr(self, "_detail_ticker", None) == ticker:
             self._show_stock_detail(ticker)
 
-    def _open_in_openbar(self, ticker: str) -> None:
-        """Launch OpenBar if needed, sync fast/slow MAs, and open ``ticker``."""
+    def _openbar_call_args(
+        self,
+    ) -> tuple[str, str, tuple[str, int], tuple[str, int], bool]:
+        """Snapshot active settings needed by OpenBar launcher helpers."""
         s = getattr(self, "settings", {}) or {}
         url = str(s.get("openbar_url", "http://127.0.0.1:19836") or "")
         tf = str(s.get("timeframe", "D") or "D")
@@ -353,22 +353,13 @@ class DetailViewMixin:
             str(s.get("slow_ma_type", "EMA")),
             int(s.get("slow_ma_len", 50) or 50),
         )
-        us = is_us()
+        return url, tf, fast_ma, slow_ma, is_us()
+
+    def _run_openbar_toast(self, fn) -> None:
+        """Run an OpenBar launcher call on a daemon thread and toast the result."""
 
         def _run():
-            from ..api.openbar_client import (
-                format_openbar_symbol,
-                open_or_launch_chart,
-            )
-
-            sym = format_openbar_symbol(ticker, us=us)
-            ok, msg = open_or_launch_chart(
-                url,
-                sym,
-                tf,
-                fast_ma=fast_ma,
-                slow_ma=slow_ma,
-            )
+            ok, msg = fn()
             kind = "success" if ok else "error"
             try:
                 self._safe_update(lambda: self._toast(msg, kind))
@@ -376,6 +367,21 @@ class DetailViewMixin:
                 logger.debug("OpenBar toast skipped", exc_info=True)
 
         threading.Thread(target=_run, daemon=True).start()
+
+    def _open_in_openbar(self, ticker: str) -> None:
+        """Launch OpenBar if needed, sync fast/slow MAs, and open ``ticker``."""
+        url, tf, fast_ma, slow_ma, us = self._openbar_call_args()
+
+        def _call():
+            from ..api.openbar_client import (
+                format_openbar_symbol,
+                open_or_launch_chart,
+            )
+
+            sym = format_openbar_symbol(ticker, us=us)
+            return open_or_launch_chart(url, sym, tf, fast_ma=fast_ma, slow_ma=slow_ma)
+
+        self._run_openbar_toast(_call)
 
     def _price_chart_card(self, ticker: str, row: dict, c: dict) -> ft.Container:
         """Build the OHLCV chart card with MA/POC overlays and range chips."""

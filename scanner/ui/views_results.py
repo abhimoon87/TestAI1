@@ -736,6 +736,77 @@ class ResultsViewMixin:
         )
         return ft.Container(content=w, expand=True), w
 
+    def _watchlist_checkbox(self, ticker: str, c: dict) -> ft.Checkbox:
+        """Compact per-stock checkbox to include ``ticker`` in OpenBar WatchList."""
+        selected = self._watchlist_selected
+        cb = ft.Checkbox(
+            value=ticker in selected,
+            tooltip=f"Add {ticker} to WatchList",
+            active_color=c["cyan"],
+            check_color=c["main_bg"],
+            scale=0.8,
+            width=22,
+            height=22,
+            data="watchlist",
+        )
+        cb.on_change = lambda e, t=ticker, box=cb: self._toggle_watchlist_ticker(
+            t, bool(box.value)
+        )
+        return cb
+
+    def _toggle_watchlist_ticker(self, ticker: str, checked: bool) -> None:
+        if checked:
+            self._watchlist_selected.add(ticker)
+        else:
+            self._watchlist_selected.discard(ticker)
+        self._update_watchlist_btn()
+
+    def _update_watchlist_btn(self) -> None:
+        btn = getattr(self, "open_watchlist_btn", None)
+        if btn is None:
+            return
+        count = len(self._watchlist_selected)
+        label = f"Open WatchList ({count})" if count else "Open WatchList"
+        if isinstance(btn.content, ft.Row):
+            for ctrl in btn.content.controls:
+                if isinstance(ctrl, ft.Text):
+                    ctrl.value = label
+                    break
+        try:
+            self._safe_update(lambda: btn.update())
+        except Exception:
+            logger.debug("Open WatchList button update skipped", exc_info=True)
+
+    def _open_watchlist_in_openbar(self, e=None) -> None:
+        """Add all checked stocks to OpenBar's WatchList and open OpenBar."""
+        selected = set(getattr(self, "_watchlist_selected", set()))
+        if not selected:
+            self._toast("Select at least one stock first", "warning")
+            return
+        # Preserve displayed order when tickers are in the current results.
+        ordered = [
+            r.get("ticker", "")
+            for r in (getattr(self, "results", None) or [])
+            if r.get("ticker") in selected
+        ]
+        seen = set(ordered)
+        ordered.extend(sorted(selected - seen))
+
+        url, tf, fast_ma, slow_ma, us = self._openbar_call_args()
+
+        def _call():
+            from ..api.openbar_client import (
+                format_openbar_symbol,
+                open_watchlist_in_openbar,
+            )
+
+            syms = [format_openbar_symbol(t, us=us) for t in ordered]
+            return open_watchlist_in_openbar(
+                url, syms, tf, fast_ma=fast_ma, slow_ma=slow_ma
+            )
+
+        self._run_openbar_toast(_call)
+
     def _openbar_row_button(self, ticker: str, c: dict) -> ft.IconButton:
         """Compact candle icon button to open ``ticker`` in OpenBar."""
         return ft.IconButton(
@@ -830,9 +901,10 @@ class ResultsViewMixin:
 
             if idx == 0:
                 rail = ft.Container(width=3, height=18, border_radius=2, bgcolor=accent)
+                watch_cb = self._watchlist_checkbox(ticker, c)
                 cell.content = ft.Row(
-                    controls=[rail, txt],
-                    spacing=5,
+                    controls=[rail, watch_cb, txt],
+                    spacing=4,
                     vertical_alignment=ft.CrossAxisAlignment.CENTER,
                 )
                 cell.tooltip = rating.title()
@@ -940,13 +1012,17 @@ class ResultsViewMixin:
         row.shadow = glow(c["glow_emerald"], blur=12, spread=-2) if is_above else None
         row._above = is_above
 
-        # Update accent rail color (first cell's inner Row → first control)
+        # Update accent rail color and WatchList checkbox on pooled rows.
         rank_cell = row.content.controls[0]
         rank_inner = rank_cell.content
         if isinstance(rank_inner, ft.Row) and rank_inner.controls:
             rail = rank_inner.controls[0]
             if isinstance(rail, ft.Container):
                 rail.bgcolor = accent
+            for ctrl in rank_inner.controls:
+                if isinstance(ctrl, ft.Checkbox) and ctrl.data == "watchlist":
+                    ctrl.value = ticker in self._watchlist_selected
+                    break
 
         # Refresh prefetched news sentiment pill on pooled rows without
         # rebuilding the row list (preserves existing copy button too).
@@ -991,9 +1067,7 @@ class ResultsViewMixin:
                 container.shadow = glow(c["glow_emerald"], blur=20, spread=0)
             else:
                 container.shadow = (
-                    _card_shadow()
-                    if getattr(container, "_above", False)
-                    else None
+                    _card_shadow() if getattr(container, "_above", False) else None
                 )
             container.scale = ft.Scale(1.005) if is_hover else ft.Scale(1.0)
             container.animate_scale = ANIM_FAST
@@ -1080,7 +1154,9 @@ class ResultsViewMixin:
             1: lambda r: r.get("ticker", ""),
             2: lambda r: _score_of(r),
             3: lambda r: rating_order.get(r.get("combined_rating", "POOR"), 0),
-            4: lambda r: 2 if r.get("entry_signal") else (1 if r.get("sell_signal") else 0),
+            4: lambda r: (
+                2 if r.get("entry_signal") else (1 if r.get("sell_signal") else 0)
+            ),
             5: lambda r: r.get("close", 0) or 0,
             6: lambda r: _ma_rank(r),
             7: lambda r: 1 if r.get("above_poc") else 0,

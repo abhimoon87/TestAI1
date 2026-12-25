@@ -430,8 +430,16 @@ def build_candlestick_chart(
         lows = df["low"].tolist()
         closes = df["close"].tolist()
         vols = df["volume"].tolist() if has_vol else [0.0] * len(closes)
-        f_raw = fast_ma.tolist() if fast_ma is not None and len(fast_ma) == len(df) else None
-        s_raw = slow_ma.tolist() if slow_ma is not None and len(slow_ma) == len(df) else None
+        f_raw = (
+            fast_ma.tolist()
+            if fast_ma is not None and len(fast_ma) == len(df)
+            else None
+        )
+        s_raw = (
+            slow_ma.tolist()
+            if slow_ma is not None and len(slow_ma) == len(df)
+            else None
+        )
         raw_idx = list(df.index)
         for i in range(len(closes)):
             o = _safe_float(opens[i])
@@ -463,7 +471,7 @@ def build_candlestick_chart(
         )
 
     pad_l = 48 if price_decimals > 0 else 44
-    pad_r, pad_t, pad_b = 10, 10, 20
+    pad_r, pad_t, pad_b = 30, 10, 20
     chart_w = max(width - pad_l - pad_r, 40)
     total_h = max(height - pad_t - pad_b, 60)
     price_h = total_h * 0.76
@@ -579,9 +587,7 @@ def build_candlestick_chart(
 
     # ── MA overlays ─────────────────────────────────────────────────
     if fast_vals:
-        shapes.extend(
-            _ma_polyline_shapes(fast_vals, _x, _y, c.get("blue", "#2dd4bf"))
-        )
+        shapes.extend(_ma_polyline_shapes(fast_vals, _x, _y, c.get("blue", "#2dd4bf")))
     if slow_vals:
         shapes.extend(
             _ma_polyline_shapes(slow_vals, _x, _y, c.get("orange", "#fb923c"))
@@ -603,7 +609,7 @@ def build_candlestick_chart(
             )
         )
         labels.append(
-            ft.Text("POC", size=8, color=poc_c, left=pad_l + chart_w - 22, top=py - 11)
+            ft.Text("POC", size=8, color=poc_c, left=pad_l + chart_w + 3, top=py - 6)
         )
 
     # ── X-axis date ticks (start / mid / end) ───────────────────────

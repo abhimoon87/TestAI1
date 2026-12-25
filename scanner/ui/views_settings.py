@@ -149,7 +149,9 @@ class SettingsViewMixin:
         (
             "Output & cache",
             [
-                _num_spec("negative_cache_ttl_hours", "Dead-cache TTL (hours, 0 = off)"),
+                _num_spec(
+                    "negative_cache_ttl_hours", "Dead-cache TTL (hours, 0 = off)"
+                ),
                 _num_spec("stale_member_max_age_days", "Stale-member age (days)"),
             ],
         ),

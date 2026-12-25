@@ -12,6 +12,8 @@ import json
 import os
 import subprocess
 import sys
+import tempfile
+import threading
 import time
 import urllib.error
 import urllib.parse
@@ -24,6 +26,7 @@ MA_INDICATOR_KIND = f"pine:{MA_SCRIPT_NAME}"
 _LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
 _TF_MAP = {"D": "1d", "W": "1w", "M": "1M"}
 _MA_FUNCS = {"HMA": "ta.hma", "EMA": "ta.ema", "SMA": "ta.sma", "VWMA": "ta.vwma"}
+_OPENBAR_LOCK = threading.Lock()
 
 
 def is_loopback_url(url: str) -> bool:
@@ -153,15 +156,34 @@ def _ensure_ma_in_list(inds: list | None) -> list[dict]:
     return items
 
 
+def _dedupe_symbols(items: list | None) -> list[str]:
+    """Strip, drop blanks, and dedupe symbols case-insensitively preserving order."""
+    out: list[str] = []
+    seen: set[str] = set()
+    for raw in items or []:
+        if not isinstance(raw, str):
+            continue
+        s = raw.strip()
+        key = s.upper()
+        if s and key not in seen:
+            out.append(s)
+            seen.add(key)
+    return out
+
+
 def configure_openbar_settings(
     config_dir: Path | None,
     symbol: str,
     interval: str,
     port: int = 19836,
-) -> None:
-    """Pre-seed OpenBar's settings.json (no BOM) with target symbol, interval & MAs."""
+    add_watch: list[str] | None = None,
+) -> int:
+    """Pre-seed OpenBar's settings.json (no BOM) with symbol, interval, MAs & Watch.
+
+    Returns the number of newly added WatchList entries (case-insensitive dedupe).
+    """
     if config_dir is None:
-        return
+        return 0
     cfg_dir = Path(config_dir)
     cfg_dir.mkdir(parents=True, exist_ok=True)
     cfg_file = cfg_dir / "settings.json"
@@ -169,15 +191,23 @@ def configure_openbar_settings(
     if cfg_file.is_file():
         try:
             loaded = json.loads(cfg_file.read_text(encoding="utf-8-sig"))
-            if isinstance(loaded, dict):
-                data = loaded
-        except (ValueError, OSError):
-            data = {}
+        except (ValueError, OSError) as ex:
+            raise OSError(f"Cannot read OpenBar settings.json: {ex}") from ex
+        if not isinstance(loaded, dict):
+            raise OSError("OpenBar settings.json must contain a JSON object")
+        data = loaded
     data["LocalAPI"] = True
     data["LocalAPIPort"] = port
     data["Symbol"] = symbol
     data["Interval"] = interval
     data["Indicators"] = _ensure_ma_in_list(data.get("Indicators"))
+    added = 0
+    if add_watch:
+        existing_watch = _dedupe_symbols(data.get("Watch"))
+        merged = _dedupe_symbols([*existing_watch, *add_watch])
+        added = len(merged) - len(existing_watch)
+        data["Watch"] = merged
+        data["ActiveDeck"] = ""
     for container in (data, *(data.get("Tabs") or [])):
         if isinstance(container, dict) and isinstance(container.get("Charts"), list):
             charts = container["Charts"]
@@ -195,8 +225,40 @@ def configure_openbar_settings(
                 "Indicators": _ensure_ma_in_list(None),
             }
         ]
-    # Write UTF-8 without BOM — Go's encoding/json rejects a leading BOM.
-    cfg_file.write_text(json.dumps(data, indent=2), encoding="utf-8")
+    # Atomic write, UTF-8 without BOM — Go's encoding/json rejects a leading BOM.
+    fd, tmp_name = tempfile.mkstemp(dir=cfg_dir, suffix=".tmp")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(json.dumps(data, indent=2))
+        os.replace(tmp_name, cfg_file)
+    except BaseException:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
+    return added
+
+
+def _wait_for_state(base_url: str, wait_s: float) -> dict | None:
+    """Poll OpenBar's /api/state until reachable or ``wait_s`` expires."""
+    deadline = time.monotonic() + wait_s
+    while time.monotonic() < deadline:
+        st = _get_state(base_url, timeout=0.5)
+        if st is not None:
+            return st
+        time.sleep(0.25)
+    return None
+
+
+def _wait_until_stopped(base_url: str, wait_s: float = 2.0) -> bool:
+    """Poll OpenBar's /api/state until unreachable or ``wait_s`` expires."""
+    deadline = time.monotonic() + wait_s
+    while time.monotonic() < deadline:
+        if _get_state(base_url, timeout=0.3) is None:
+            return True
+        time.sleep(0.15)
+    return False
 
 
 def _get_state(base_url: str, timeout: float = 1.0) -> dict | None:
@@ -212,11 +274,28 @@ def _get_state(base_url: str, timeout: float = 1.0) -> dict | None:
 def _launch_openbar(exe_path: Path) -> None:
     kwargs: dict = {"close_fds": True}
     if sys.platform == "win32":
-        kwargs["creationflags"] = (
-            getattr(subprocess, "DETACHED_PROCESS", 0x00000008)
-            | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0x00000200)
-        )
+        kwargs["creationflags"] = getattr(
+            subprocess, "DETACHED_PROCESS", 0x00000008
+        ) | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0x00000200)
     subprocess.Popen([str(exe_path)], **kwargs)
+
+
+def _stop_openbar(exe_name: str = "OpenBar.exe") -> None:
+    """Stop a running OpenBar process before rewriting settings.json."""
+    if sys.platform == "win32":
+        kwargs = {
+            "stdout": subprocess.DEVNULL,
+            "stderr": subprocess.DEVNULL,
+            "creationflags": getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000),
+        }
+        subprocess.run(["taskkill", "/IM", exe_name, "/F"], check=False, **kwargs)
+    else:
+        subprocess.run(
+            ["pkill", "-x", Path(exe_name).stem],
+            check=False,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
 
 
 def open_chart(
@@ -277,38 +356,109 @@ def open_or_launch_chart(
     ma_label = f"{fast_type}{fast_len}/{slow_type}{slow_len}"
     cfg_dir = config_dir if config_dir is not None else default_openbar_config_dir()
 
-    try:
-        sync_ma_indicator(cfg_dir, fast_type, fast_len, slow_type, slow_len)
-    except OSError as ex:
-        return False, f"Failed to write OpenBar MA script: {ex}"
+    with _OPENBAR_LOCK:
+        try:
+            sync_ma_indicator(cfg_dir, fast_type, fast_len, slow_type, slow_len)
+        except OSError as ex:
+            return False, f"Failed to write OpenBar MA script: {ex}"
 
-    state = _get_state(base, timeout=0.6)
-    if state is not None:
-        ok, msg = open_chart(base, sym, timeframe)
-        if not ok:
-            return ok, msg
-        inds = state.get("indicators") or []
-        if MA_INDICATOR_KIND in inds:
-            return True, f"Opened {sym} ({iv}) · {ma_label}"
-        return True, f"Opened {sym} ({iv}) — enable HMAxEMA MAs in Indicators"
+        state = _get_state(base, timeout=0.6)
+        if state is not None:
+            ok, msg = open_chart(base, sym, timeframe)
+            if not ok:
+                return ok, msg
+            inds = state.get("indicators") or []
+            if MA_INDICATOR_KIND in inds:
+                return True, f"Opened {sym} ({iv}) · {ma_label}"
+            return True, f"Opened {sym} ({iv}) — enable HMAxEMA MAs in Indicators"
+
+        exe = exe_path if exe_path is not None else default_openbar_exe()
+        if exe is None or not Path(exe).is_file():
+            return False, "OpenBar.exe not found in %LOCALAPPDATA%\\OpenBar\\OpenBar"
+
+        port = urllib.parse.urlparse(base).port or 19836
+        try:
+            configure_openbar_settings(cfg_dir, sym, iv, port=port)
+            _launch_openbar(Path(exe))
+        except OSError as ex:
+            return False, f"Failed to launch OpenBar: {ex}"
+
+        st = _wait_for_state(base, launch_wait_s)
+        if st is not None:
+            if st.get("symbol") != sym or st.get("interval") != iv:
+                open_chart(base, sym, timeframe)
+            return True, f"Launched OpenBar: {sym} ({iv}) · {ma_label}"
+        return True, f"Launching OpenBar: {sym} ({iv}) · {ma_label}"
+
+
+def open_watchlist_in_openbar(
+    base_url: str,
+    symbols: list[str],
+    timeframe: str = "D",
+    *,
+    fast_ma: tuple[str, int] = ("HMA", 40),
+    slow_ma: tuple[str, int] = ("EMA", 50),
+    exe_path: Path | None = None,
+    config_dir: Path | None = None,
+    launch_wait_s: float = 6.0,
+) -> tuple[bool, str]:
+    """Add unique ``symbols`` to OpenBar's WatchList and open."""
+    base = str(base_url or "").strip().rstrip("/")
+    if not is_loopback_url(base):
+        return False, "OpenBar URL must be a local loopback http:// address"
+    ordered = _dedupe_symbols(symbols)
+    if not ordered:
+        return False, "Select at least one stock first"
 
     exe = exe_path if exe_path is not None else default_openbar_exe()
     if exe is None or not Path(exe).is_file():
         return False, "OpenBar.exe not found in %LOCALAPPDATA%\\OpenBar\\OpenBar"
 
+    iv = map_timeframe(timeframe)
+    fast_type, fast_len = fast_ma
+    slow_type, slow_len = slow_ma
+    cfg_dir = config_dir if config_dir is not None else default_openbar_config_dir()
     port = urllib.parse.urlparse(base).port or 19836
-    try:
-        configure_openbar_settings(cfg_dir, sym, iv, port=port)
-        _launch_openbar(Path(exe))
-    except OSError as ex:
-        return False, f"Failed to launch OpenBar: {ex}"
 
-    deadline = time.monotonic() + launch_wait_s
-    while time.monotonic() < deadline:
-        st = _get_state(base, timeout=0.5)
-        if st is not None:
-            if st.get("symbol") != sym or st.get("interval") != iv:
-                open_chart(base, sym, timeframe)
-            return True, f"Launched OpenBar: {sym} ({iv}) · {ma_label}"
-        time.sleep(0.25)
-    return True, f"Launching OpenBar: {sym} ({iv}) · {ma_label}"
+    with _OPENBAR_LOCK:
+        try:
+            sync_ma_indicator(cfg_dir, fast_type, fast_len, slow_type, slow_len)
+            state = _get_state(base, timeout=0.6)
+            if state is not None:
+                existing_keys = {
+                    str(w).strip().upper()
+                    for w in (state.get("watchlist") or [])
+                    if isinstance(w, str)
+                }
+                if all(s.upper() in existing_keys for s in ordered):
+                    open_chart(base, ordered[0], timeframe)
+                    return (
+                        True,
+                        f"Opened OpenBar WatchList (all {len(ordered)} already in list)",
+                    )
+                # OpenBar has no HTTP/MCP write endpoint for WatchList and overwrites
+                # settings.json on exit, so force-stop before updating Watch if running.
+                _stop_openbar(Path(exe).name)
+                if not _wait_until_stopped(base, wait_s=2.0):
+                    return (
+                        False,
+                        "Could not stop OpenBar before updating WatchList",
+                    )
+            added = configure_openbar_settings(
+                cfg_dir, ordered[0], iv, port=port, add_watch=ordered
+            )
+            _launch_openbar(Path(exe))
+        except OSError as ex:
+            return False, f"Failed to open OpenBar WatchList: {ex}"
+
+        skipped = len(ordered) - added
+        if added == 0:
+            detail = f"all {len(ordered)} already in list"
+        elif skipped > 0:
+            detail = f"{added} added, {skipped} already in list"
+        else:
+            detail = f"{added} stock(s) added"
+
+        if _wait_for_state(base, launch_wait_s) is not None:
+            return True, f"Opened OpenBar WatchList ({detail})"
+        return True, f"Launching OpenBar WatchList ({detail})"

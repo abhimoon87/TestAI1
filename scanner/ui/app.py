@@ -120,6 +120,7 @@ class ScannerApp(
         self._chart_attempted = set()
         self._chart_dfs = {}
         self._chart_range = "6M"
+        self._watchlist_selected = set()
         # Must stay re-entrant: _render_current_page holds this lock while
         # _visible_results (and _display_results before it) re-acquires it.
         # Downgrading to threading.Lock deadlocks the results grid.
@@ -1467,6 +1468,17 @@ class ScannerApp(
         self._persist_thread = t
         t.start()
 
+    def _clear_selection_and_charts(self) -> None:
+        """Reset transient WatchList selection and cached detail OHLCV frames."""
+        if hasattr(self, "_watchlist_selected"):
+            self._watchlist_selected.clear()
+        if hasattr(self, "_update_watchlist_btn"):
+            self._update_watchlist_btn()
+        if hasattr(self, "_chart_dfs"):
+            self._chart_dfs.clear()
+        if hasattr(self, "_chart_attempted"):
+            self._chart_attempted.clear()
+
     def _clear_results(self, e=None, *, update: bool = True):
         with self._results_lock:
             self.results = []
@@ -1477,6 +1489,7 @@ class ScannerApp(
             self._row_pool.clear()
         if hasattr(self, "_row_cells"):
             self._row_cells.clear()
+        self._clear_selection_and_charts()
         for attr in (
             "table_column",
             "chart_holder",

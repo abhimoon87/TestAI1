@@ -70,6 +70,8 @@ class ScanOrchestrationMixin:
             self._row_pool.clear()
         if hasattr(self, "_row_cells"):
             self._row_cells.clear()
+        if hasattr(self, "_clear_selection_and_charts"):
+            self._clear_selection_and_charts()
 
         if self.active_view == "dashboard":
             self.table_column.controls.clear()

@@ -140,6 +140,7 @@ def test_market_snapshot_uses_active_market_indices(monkeypatch):
 def test_us_detail_hides_institutional_card_and_market_lens_buttons(monkeypatch):
     set_market("US")
     app = _make_app()
+    app._start_chart_load = lambda t: None
     panel = app._build_detail_panel(_detail_row(), app.theme_colors)
     texts = _texts(panel)
     assert "Institutional Positioning" not in texts
