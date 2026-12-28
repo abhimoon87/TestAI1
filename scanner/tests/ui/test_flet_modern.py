@@ -215,7 +215,7 @@ def test_toast_sets_snackbar_and_updates():
     bar = app.page.shown[0]
     assert isinstance(bar, ft.SnackBar)
     assert isinstance(bar.content, ft.Row)
-    text = bar.content.controls[1]
+    text = bar.content.controls[2]
     assert text.value == "Scan complete — 5 results"
     assert bar.open is True
     assert app.page.update_calls == before + 1
@@ -224,7 +224,7 @@ def test_toast_sets_snackbar_and_updates():
 def test_toast_error_uses_white_text():
     app = _ready_app()
     app._toast("boom", "error")
-    assert app.page.shown[0].content.controls[1].color == "#ffffff"
+    assert app.page.shown[0].content.controls[2].color == "#ffffff"
 
 
 # ── Sidebar collapse + keyboard ───────────────────────────────────────
@@ -484,15 +484,10 @@ def test_grad_v_builds_vertical_linear_gradient():
     assert (g.end.x, g.end.y) == (0.0, 1.0)
 
 
-def test_depth_has_drop_shadow_plus_inset_highlight():
-    import flet as ft
-
+def test_depth_is_flat_for_obsidian_theme():
     from scanner.ui.ui_kit import depth
 
-    shadows = depth()
-    assert len(shadows) == 2
-    assert shadows[0].blur_style == ft.BlurStyle.NORMAL
-    assert shadows[1].blur_style == ft.BlurStyle.INNER
+    assert depth() == []
 
 
 def test_label_uppercases_with_letter_spacing():

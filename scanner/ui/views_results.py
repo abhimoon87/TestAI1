@@ -29,7 +29,6 @@ from .ui_kit import (
     ANIM_NORMAL,
     OPTIONAL_COLS,
     RADIUS_LG,
-    RADIUS_MD,
     RADIUS_SM,
     ROW_H,
     _border_all,
@@ -37,7 +36,6 @@ from .ui_kit import (
     _margin_only,
     _padding_only,
     glow,
-    grad_v,
     hidden_cols,
     rating_color,
     score_color,
@@ -229,6 +227,14 @@ class ResultsViewMixin:
         with self._results_lock:
             results = list(self.all_results)
         shown = self._sorted_visible()
+        hero = getattr(self, "hero", None)
+        if hero is not None:
+            hero.visible = not bool(results)
+        if getattr(self, "_detail_ticker", None) is None:
+            for attr in ("insight_strip", "section_header"):
+                ctrl = getattr(self, attr, None)
+                if ctrl is not None:
+                    ctrl.visible = True
         logger.info(
             "_render_current_page: results=%d shown=%d scanning=%s active_view=%s table_ctrls=%d",
             len(results),
@@ -477,27 +483,11 @@ class ResultsViewMixin:
             )
         return ft.Container(
             content=ft.Row(controls=headers, spacing=2),
-            gradient=grad_v(c["grad_header"]),
-            border_radius=RADIUS_MD,
-            border=_border_all(1, c["border_light"]),
+            bgcolor=c["panel_bg"],
+            border=ft.Border(bottom=ft.BorderSide(1, c["border"])),
             height=self._row_h(),
             padding=_padding_only(left=6, right=6, top=4, bottom=4),
-            margin=_margin_only(bottom=6),
-            # Pinned above the scrolling grid — a soft drop shadow keeps
-            # the seam readable while rows pass underneath.
-            shadow=[
-                ft.BoxShadow(
-                    blur_radius=8,
-                    offset=ft.Offset(0, 3),
-                    color=ft.Colors.with_opacity(0.35, ft.Colors.BLACK),
-                ),
-                ft.BoxShadow(
-                    blur_style=ft.BlurStyle.INNER,
-                    blur_radius=4,
-                    offset=ft.Offset(0, 1),
-                    color=ft.Colors.with_opacity(0.08, ft.Colors.WHITE),
-                ),
-            ],
+            margin=_margin_only(bottom=2),
         )
 
     # ── Active-filter chips (pinned section header) ───────────────────
@@ -570,17 +560,17 @@ class ResultsViewMixin:
 
     # ── Grid keyboard navigation (↑/↓ select, Enter → detail) ─────────
 
-    def _kb_active(self) -> bool:
+    def _kb_active(self, *, allow_detail: bool = False) -> bool:
         """Grid nav keys apply only on the dashboard, no overlay/input."""
         return (
             self.active_view == "dashboard"
             and getattr(self, "_palette_dlg", None) is None
             and not getattr(self, "_input_focused", False)
-            and getattr(self, "_detail_ticker", None) is None
+            and (allow_detail or getattr(self, "_detail_ticker", None) is None)
         )
 
     def _kb_move(self, delta: int):
-        if not self._kb_active():
+        if not self._kb_active(allow_detail=True):
             return
         shown = self._sorted_visible()
         if not shown:
@@ -601,7 +591,34 @@ class ResultsViewMixin:
             idx = max(0, min(cur + delta, len(page) - 1))
         self._kb_ticker = page[idx].get("ticker")
         self._apply_kb_selection()
+        if getattr(self, "_detail_ticker", None) is not None and self._kb_ticker:
+            self._show_stock_detail(self._kb_ticker)
+            return
         self.page.update()
+
+    def _kb_toggle_watchlist(self):
+        if not self._kb_active(allow_detail=True):
+            return
+        ticker = getattr(self, "_detail_ticker", None) or getattr(
+            self, "_kb_ticker", None
+        )
+        if not ticker:
+            return
+        checked = ticker not in self._watchlist_selected
+        self._toggle_watchlist_ticker(ticker, checked)
+        row = (getattr(self, "_row_pool", None) or {}).get(ticker)
+        if row is not None and isinstance(row.content.controls[0].content, ft.Row):
+            for ctrl in row.content.controls[0].content.controls:
+                if isinstance(ctrl, ft.Checkbox) and ctrl.data == "watchlist":
+                    ctrl.value = checked
+                    break
+        dcb = getattr(self, "_detail_watchlist_cb", None)
+        if dcb is not None and getattr(self, "_detail_ticker", None) == ticker:
+            dcb.value = checked
+        try:
+            self.page.update()
+        except Exception:
+            pass
 
     def _kb_open(self):
         if not self._kb_active():
@@ -761,21 +778,51 @@ class ResultsViewMixin:
             self._watchlist_selected.discard(ticker)
         self._update_watchlist_btn()
 
-    def _update_watchlist_btn(self) -> None:
-        btn = getattr(self, "open_watchlist_btn", None)
-        if btn is None:
-            return
-        count = len(self._watchlist_selected)
-        label = f"Open WatchList ({count})" if count else "Open WatchList"
-        if isinstance(btn.content, ft.Row):
-            for ctrl in btn.content.controls:
-                if isinstance(ctrl, ft.Text):
-                    ctrl.value = label
-                    break
+    def _clear_watchlist_selection(self) -> None:
+        self._watchlist_selected.clear()
+        for row in (getattr(self, "_row_pool", None) or {}).values():
+            inner = row.content.controls[0].content if row.content.controls else None
+            if isinstance(inner, ft.Row):
+                for ctrl in inner.controls:
+                    if isinstance(ctrl, ft.Checkbox) and ctrl.data == "watchlist":
+                        ctrl.value = False
+        dcb = getattr(self, "_detail_watchlist_cb", None)
+        if dcb is not None:
+            dcb.value = False
+        self._update_watchlist_btn()
         try:
-            self._safe_update(lambda: btn.update())
+            self.page.update()
         except Exception:
-            logger.debug("Open WatchList button update skipped", exc_info=True)
+            pass
+
+    def _update_watchlist_btn(self) -> None:
+        count = len(self._watchlist_selected)
+        btn = getattr(self, "open_watchlist_btn", None)
+        if btn is not None:
+            label = f"Open WatchList ({count})" if count else "Open WatchList"
+            if isinstance(btn.content, ft.Row):
+                for ctrl in btn.content.controls:
+                    if isinstance(ctrl, ft.Text):
+                        ctrl.value = label
+                        break
+            try:
+                self._safe_update(lambda: btn.update())
+            except Exception:
+                logger.debug("Open WatchList button update skipped", exc_info=True)
+        bar = getattr(self, "bulk_bar", None)
+        bar_row = getattr(self, "bulk_bar_row", None)
+        lbl = getattr(self, "bulk_bar_label", None)
+        if bar is not None:
+            bar.visible = count > 0
+            if bar_row is not None:
+                bar_row.visible = count > 0
+            if lbl is not None:
+                lbl.value = f"{count} selected"
+            target = bar_row if bar_row is not None else bar
+            try:
+                self._safe_update(lambda: target.update())
+            except Exception:
+                logger.debug("Bulk WatchList bar update skipped", exc_info=True)
 
     def _open_watchlist_in_openbar(self, e=None) -> None:
         """Add all checked stocks to OpenBar's WatchList and open OpenBar."""
@@ -952,12 +999,9 @@ class ResultsViewMixin:
                 vertical_alignment=ft.CrossAxisAlignment.CENTER,
             ),
             bgcolor=bg,
-            border_radius=RADIUS_SM,
-            border=_border_all(1, c["border"]) if is_above else None,
-            shadow=_card_shadow() if is_above else None,
+            border=ft.Border(bottom=ft.BorderSide(1, c["border"])),
             height=self._row_h(),
             padding=_padding_only(left=6, right=6),
-            margin=_margin_only(bottom=1),
         )
         row.on_hover = lambda e, base=bg: self._on_row_hover(row, base, e)
         # Whole row → detail view (badge keeps news, buttons handle their own
@@ -1533,7 +1577,7 @@ class ResultsViewMixin:
         # an uncapped strip-width canvas stretched 10 buckets into fat bars
         # with a void on the empty side.
         pw = int(getattr(self.page, "width", 0) or 1600)
-        avail = max(360, min(pw - RAIL_W - SIDE_W - RIGHT_W - 440, 560))
+        avail = max(260, min(pw - RAIL_W - SIDE_W - RIGHT_W - 490, 480))
         self.chart_bars.controls = [
             build_score_histogram(
                 results,

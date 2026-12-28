@@ -16,7 +16,6 @@ import threading
 from typing import ClassVar
 
 import flet as ft
-from flet.controls.alignment import Alignment
 
 from ..shared.constants import score_of as _score_of
 from ..shared.detail_specs import fmt_cr, fmt_pct, signal_specs
@@ -28,6 +27,7 @@ from .ui_kit import (
     FS_MD,
     FS_XS,
     RADIUS_LG,
+    RADIUS_MD,
     RADIUS_SM,
     _border_all,
     _card_shadow,
@@ -49,6 +49,7 @@ class DetailViewMixin:
             return
         prev = getattr(self, "_detail_ticker", None)
         self._detail_ticker = ticker
+        self._kb_ticker = ticker
         if prev != ticker:
             # Fresh detail open → allow one background reload attempt.
             # Per-ticker slots: a slow earlier thread finishing for another
@@ -77,6 +78,10 @@ class DetailViewMixin:
         holder = getattr(self, "header_holder", None)
         if holder is not None:
             holder.controls = []
+        for attr in ("insight_strip", "section_header"):
+            ctrl = getattr(self, attr, None)
+            if ctrl is not None:
+                ctrl.visible = False
         self.pagination_bar.visible = False
         self.page.update()
 
@@ -383,7 +388,42 @@ class DetailViewMixin:
 
         self._run_openbar_toast(_call)
 
-    def _price_chart_card(self, ticker: str, row: dict, c: dict) -> ft.Container:
+    def _detail_rail_rows(self) -> list:
+        """Rows shown in the Master-Detail rail (matches j/k sort & filter)."""
+        return (
+            self._sorted_visible()
+            if hasattr(self, "_sorted_visible")
+            and hasattr(self, "all_results")
+            and self.all_results
+            else (getattr(self, "results", None) or [])
+        )
+
+    def _detail_chart_size(self, rail_rows: list | None = None) -> tuple[int, int]:
+        """Compute responsive candlestick (width, height) for the detail pane."""
+        from .views_layout import RAIL_W, RIGHT_W, SIDE_W
+
+        page = getattr(self, "page", None)
+        pw = int(getattr(page, "width", 0) or 1600)
+        ph = int(getattr(page, "height", 0) or 900)
+        sb = getattr(self, "sidebar", None)
+        side_w = int(getattr(sb, "width", SIDE_W) or 0) if sb is not None else SIDE_W
+        rp = getattr(self, "right_panel", None)
+        right_w = RIGHT_W if (rp is not None and getattr(rp, "visible", False)) else 0
+        rows = self._detail_rail_rows() if rail_rows is None else rail_rows
+        rail_w = 168 if len(rows) > 1 else 0
+        # 300px breakdown column + container paddings/gaps (~68px).
+        chart_w = max(520, min(1400, pw - RAIL_W - side_w - right_w - rail_w - 368))
+        # Leave room for topbar, detail header, toolbar, KEY SIGNALS, status bar.
+        chart_h = max(320, min(620, ph - 310))
+        return chart_w, chart_h
+
+    def _price_chart_card(
+        self,
+        ticker: str,
+        row: dict,
+        c: dict,
+        chart_size: tuple[int, int] | None = None,
+    ) -> ft.Container:
         """Build the OHLCV chart card with MA/POC overlays and range chips."""
         from ..backend.scoring import get_ma
         from .views_charts import build_candlestick_chart, build_price_chart
@@ -392,14 +432,17 @@ class DetailViewMixin:
         key = self._chart_cache_key(ticker)
         _, _period, tf = key
         tf_name = {"D": "Daily", "W": "Weekly", "M": "Monthly"}.get(tf, "Daily")
+        chart_w, chart_h = (
+            self._detail_chart_size() if chart_size is None else chart_size
+        )
 
         if key not in self._chart_dfs:
             self._start_chart_load(ticker)
             base_chart = build_price_chart(
                 closes=px_tail,
                 c=c,
-                width=600,
-                height=240,
+                width=chart_w,
+                height=chart_h,
                 title="",
             )
             return ft.Container(
@@ -451,14 +494,23 @@ class DetailViewMixin:
                 slow_ma = get_ma(slow_type, df["close"], slow_len, vol_s)
             except (ValueError, TypeError):
                 logger.debug("Slow MA overlay skipped for %s", ticker, exc_info=True)
-            if bars is not None and len(df) > bars:
-                view_df = df.iloc[-bars:]
-                if fast_ma is not None:
-                    fast_ma = fast_ma.iloc[-bars:]
-                if slow_ma is not None:
-                    slow_ma = slow_ma.iloc[-bars:]
 
         poc = row.get("vp_poc")
+        cross_indices: list[tuple[int, str]] = []
+        if fast_ma is not None and slow_ma is not None and len(fast_ma) == len(slow_ma):
+            f_vals = fast_ma.tolist()
+            s_vals = slow_ma.tolist()
+            for i in range(1, len(f_vals)):
+                try:
+                    fp, sp = float(f_vals[i - 1]), float(s_vals[i - 1])
+                    fc, sc = float(f_vals[i]), float(s_vals[i])
+                except (TypeError, ValueError):
+                    continue
+                if fp <= sp and fc > sc:
+                    cross_indices.append((i, "bull"))
+                elif fp >= sp and fc < sc:
+                    cross_indices.append((i, "bear"))
+        chart_actions: dict = {}
         chart_ctrl = build_candlestick_chart(
             view_df,
             c=c,
@@ -467,11 +519,38 @@ class DetailViewMixin:
             fast_label=f"{fast_type}{fast_len}",
             slow_label=f"{slow_type}{slow_len}",
             poc=poc,
-            width=600,
-            height=280,
+            cross_indices=cross_indices,
+            width=chart_w,
+            height=chart_h,
             price_decimals=profile().price_decimals,
             fallback_closes=px_tail,
+            initial_bars=bars,
+            controls_out=chart_actions,
         )
+
+        def _zoom_chip(glyph: str, tip: str, key_name: str) -> ft.Container:
+            return ft.Container(
+                content=ft.Text(
+                    glyph,
+                    size=FS_BASE,
+                    weight=ft.FontWeight.BOLD,
+                    color=c["text_dim"],
+                ),
+                bgcolor=c["card"],
+                border=_border_all(1, c["border"]),
+                border_radius=RADIUS_SM,
+                padding=_padding_only(left=7, right=7, top=1, bottom=1),
+                tooltip=tip,
+                on_click=lambda _e, k=key_name: (
+                    chart_actions[k]() if k in chart_actions else None
+                ),
+            )
+
+        zoom_chips = [
+            _zoom_chip("−", "Zoom out (scroll down)", "zoom_out"),
+            _zoom_chip("+", "Zoom in (scroll up)", "zoom_in"),
+            _zoom_chip("↺", "Reset zoom (double-click chart)", "reset"),
+        ]
 
         range_chips = []
         for opt in self._CHART_RANGES:
@@ -511,6 +590,8 @@ class DetailViewMixin:
                 ),
                 ft.Row(legend_items, spacing=8),
                 ft.Container(expand=True),
+                ft.Row(zoom_chips, spacing=3),
+                ft.Container(width=1, height=16, bgcolor=c["border"]),
                 ft.Row(range_chips, spacing=4),
             ],
             spacing=8,
@@ -531,6 +612,19 @@ class DetailViewMixin:
         ml_sector = str(row.get("_ml_sector") or "").strip()
 
         # ── Header with back button ──────────────────────────────────
+        detail_watch_cb = ft.Checkbox(
+            label="Add to WatchList",
+            value=ticker in getattr(self, "_watchlist_selected", set()),
+            label_style=ft.TextStyle(size=FS_BASE, color=c["text_dim"]),
+            active_color=c["cyan"],
+            check_color=c["main_bg"],
+            tooltip=f"Include {ticker} in OpenBar WatchList",
+        )
+        detail_watch_cb.on_change = lambda _, t=ticker, box=detail_watch_cb: (
+            self._toggle_watchlist_ticker(t, bool(box.value))
+        )
+        self._detail_watchlist_cb = detail_watch_cb
+
         title_col = ft.Column(
             [
                 ft.Text(
@@ -611,6 +705,7 @@ class DetailViewMixin:
                         if self.settings.get("openbar_enabled")
                         else []
                     ),
+                    detail_watch_cb,
                     ft.IconButton(
                         icon=ft.Icons.SEARCH_ROUNDED,
                         icon_size=16,
@@ -646,21 +741,19 @@ class DetailViewMixin:
                 spacing=8,
                 vertical_alignment=ft.CrossAxisAlignment.CENTER,
             ),
-            # Subtle left-to-right lift — the one gradient inside detail.
-            gradient=ft.LinearGradient(
-                begin=Alignment.CENTER_LEFT,
-                end=Alignment.CENTER_RIGHT,
-                colors=[c["card"], c["card2"]],
-            ),
-            border_radius=RADIUS_LG,
+            bgcolor=c["card"],
+            border_radius=RADIUS_MD,
             border=_border_all(1, c["border"]),
-            shadow=_card_shadow(),
             padding=_padding_only(left=12, right=12, top=8, bottom=8),
             margin=_margin_only(bottom=8),
         )
 
         # ── Price chart ──────────────────────────────────────────────
-        price_chart = self._price_chart_card(ticker, row, c)
+        pool_rows = self._detail_rail_rows()
+        chart_w, chart_h = self._detail_chart_size(pool_rows)
+        price_chart = self._price_chart_card(
+            ticker, row, c, chart_size=(chart_w, chart_h)
+        )
 
         # ── Score breakdown ──────────────────────────────────────────
         breakdown = build_score_breakdown(row, c, width=300, height=200)
@@ -671,7 +764,11 @@ class DetailViewMixin:
         ]
 
         signal_items = []
-        for label, value, color in signals_data:
+        for idx, (label, value, color) in enumerate(signals_data):
+            if idx > 0:
+                signal_items.append(
+                    ft.Container(width=1, height=28, bgcolor=c["border"])
+                )
             signal_items.append(
                 ft.Container(
                     content=ft.Column(
@@ -680,17 +777,13 @@ class DetailViewMixin:
                             ft.Text(
                                 value,
                                 size=FS_LG,
-                                weight=ft.FontWeight.BOLD,
+                                weight=ft.FontWeight.W_600,
                                 color=color,
                             ),
                         ],
                         spacing=2,
                     ),
-                    bgcolor=c["card"],
-                    border_radius=RADIUS_SM,
-                    border=_border_all(1, c["border"]),
-                    padding=_padding_only(left=10, right=10, top=6, bottom=6),
-                    width=80,
+                    padding=_padding_only(left=12, right=12, top=4, bottom=4),
                 )
             )
 
@@ -698,20 +791,24 @@ class DetailViewMixin:
             content=ft.Column(
                 [
                     ft.Text(
-                        "Key Signals",
-                        size=FS_MD,
+                        "KEY SIGNALS",
+                        size=FS_XS,
                         weight=ft.FontWeight.BOLD,
-                        color=c["cyan"],
+                        color=c["text_faint"],
                     ),
-                    ft.Row(signal_items, spacing=6, wrap=True),
+                    ft.Row(
+                        signal_items,
+                        spacing=0,
+                        wrap=True,
+                        vertical_alignment=ft.CrossAxisAlignment.CENTER,
+                    ),
                 ],
                 spacing=6,
             ),
             bgcolor=c["card"],
-            border_radius=RADIUS_LG,
+            border_radius=RADIUS_MD,
             border=_border_all(1, c["border"]),
-            shadow=_card_shadow(),
-            padding=12,
+            padding=_padding_only(left=14, right=14, top=10, bottom=10),
             margin=_margin_only(bottom=8),
         )
 
@@ -739,10 +836,10 @@ class DetailViewMixin:
             content=ft.Column(
                 [
                     ft.Text(
-                        "Why this trade?",
-                        size=FS_MD,
+                        "WHY THIS TRADE",
+                        size=FS_XS,
                         weight=ft.FontWeight.BOLD,
-                        color=c["cyan"],
+                        color=c["text_faint"],
                     ),
                     ft.Divider(height=1, color=c["border"]),
                 ]
@@ -757,17 +854,16 @@ class DetailViewMixin:
                         ),
                     ]
                 ),
-                spacing=5,
+                spacing=6,
             ),
             bgcolor=c["card"],
-            border_radius=RADIUS_LG,
+            border_radius=RADIUS_MD,
             border=_border_all(1, c["border"]),
-            shadow=_card_shadow(),
             padding=12,
             margin=_margin_only(bottom=8),
         )
 
-        # ── Compose layout ───────────────────────────────────────────
+        # ── Compose layout (Master-Detail rail when multiple rows) ──
         left_col = ft.Column(
             [
                 price_chart,
@@ -775,6 +871,7 @@ class DetailViewMixin:
             ],
             spacing=8,
             expand=True,
+            horizontal_alignment=ft.CrossAxisAlignment.STRETCH,
         )
 
         right_col = ft.Column(
@@ -783,14 +880,107 @@ class DetailViewMixin:
                 reasons_panel,
             ],
             spacing=8,
-            width=320,
+            width=300,
         )
+
+        main_children: list[ft.Control] = []
+        if len(pool_rows) > 1:
+            rail_items = []
+            for rr in pool_rows[:50]:
+                rt = rr.get("ticker", "?")
+                rsc = _score_of(rr)
+                is_cur = rt == ticker
+                pill_txt = (
+                    "BUY"
+                    if rr.get("entry_signal")
+                    else ("SELL" if rr.get("sell_signal") else "")
+                )
+                pill_col = c["green"] if pill_txt == "BUY" else c["red"]
+                rail_items.append(
+                    ft.Container(
+                        content=ft.Row(
+                            [
+                                ft.Text(
+                                    rt,
+                                    size=FS_BASE,
+                                    weight=ft.FontWeight.BOLD
+                                    if is_cur
+                                    else ft.FontWeight.NORMAL,
+                                    color=c["cyan"] if is_cur else c["text"],
+                                    expand=True,
+                                    max_lines=1,
+                                    overflow=ft.TextOverflow.ELLIPSIS,
+                                ),
+                                *(
+                                    [
+                                        ft.Text(
+                                            pill_txt,
+                                            size=FS_XS,
+                                            weight=ft.FontWeight.BOLD,
+                                            color=pill_col,
+                                        )
+                                    ]
+                                    if pill_txt
+                                    else []
+                                ),
+                                ft.Text(
+                                    f"{rsc:.0f}",
+                                    size=FS_BASE,
+                                    weight=ft.FontWeight.BOLD,
+                                    color=score_color(rsc, c),
+                                ),
+                            ],
+                            spacing=4,
+                            vertical_alignment=ft.CrossAxisAlignment.CENTER,
+                        ),
+                        bgcolor=ft.Colors.with_opacity(0.14, c["cyan"])
+                        if is_cur
+                        else None,
+                        border=_border_all(1, c["cyan"]) if is_cur else None,
+                        border_radius=RADIUS_SM,
+                        padding=_padding_only(left=8, right=8, top=5, bottom=5),
+                        on_click=lambda _, tok=rt: self._show_stock_detail(tok),
+                    )
+                )
+            main_children.append(
+                ft.Container(
+                    content=ft.Column(
+                        [
+                            ft.Text(
+                                "RESULTS",
+                                size=FS_XS,
+                                weight=ft.FontWeight.BOLD,
+                                color=c["text_faint"],
+                            ),
+                            ft.Column(
+                                rail_items,
+                                spacing=2,
+                                scroll=ft.ScrollMode.AUTO,
+                                expand=True,
+                            ),
+                        ],
+                        spacing=6,
+                    ),
+                    width=168,
+                    height=chart_h + 116,
+                    bgcolor=c["card"],
+                    border=_border_all(1, c["border"]),
+                    border_radius=RADIUS_LG,
+                    padding=8,
+                )
+            )
+        main_children.extend([left_col, right_col])
 
         return ft.Container(
             content=ft.Column(
                 [
                     header,
-                    ft.Row([left_col, right_col], spacing=12, expand=True),
+                    ft.Row(
+                        main_children,
+                        spacing=10,
+                        expand=True,
+                        vertical_alignment=ft.CrossAxisAlignment.START,
+                    ),
                     # India-only full-width section: independent of "Why this
                     # trade?" in the right column above.
                     *([] if is_us() else [self._institutional_card(ticker, c)]),
@@ -803,5 +993,6 @@ class DetailViewMixin:
     def _back_to_results(self):
         """Return from detail view to the results table."""
         self._detail_ticker = None
+        self._detail_watchlist_cb = None
         self._render_current_page()
         self.page.update()

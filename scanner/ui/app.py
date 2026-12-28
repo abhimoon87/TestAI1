@@ -425,7 +425,11 @@ class ScannerApp(
         self._right_pinned = not getattr(self, "_right_pinned", False)
         rp = getattr(self, "right_panel", None)
         if rp is not None:
-            rp.visible = self._right_pinned or self.width_tier != TIER_COMPACT
+            rp.visible = self._right_pinned
+        detail_t = getattr(self, "_detail_ticker", None)
+        if detail_t:
+            self._show_stock_detail(detail_t)
+            return
         try:
             self.page.update()
         except Exception:
@@ -466,7 +470,7 @@ class ScannerApp(
 
         rp = getattr(self, "right_panel", None)
         if rp is not None:
-            rp.visible = not compact or getattr(self, "_right_pinned", False)
+            rp.visible = bool(getattr(self, "_right_pinned", False))
 
         # Sidebar auto-collapses into compact; widen restores it unless
         # the user had collapsed it manually before (or during) compact.
@@ -496,6 +500,10 @@ class ScannerApp(
         if getattr(self, "_row_cells", None):
             self._row_cells.clear()
         if self.active_view == "dashboard":
+            detail_t = getattr(self, "_detail_ticker", None)
+            if detail_t:
+                self._show_stock_detail(detail_t)
+                return
             self._render_current_page()
         try:
             self.page.update()
@@ -523,21 +531,33 @@ class ScannerApp(
             c = self.theme_colors
             if kind == "success":
                 bg, fg, accent = c["green"], c["on_accent"], c["on_accent"]
+                ico = ft.Icons.CHECK_CIRCLE_ROUNDED
             elif kind == "error":
                 bg, fg, accent = c["red"], "#ffffff", "#ffffff"
+                ico = ft.Icons.ERROR_ROUNDED
+            elif kind == "warning":
+                bg, fg, accent = c["card2"], c["text"], c["orange"]
+                ico = ft.Icons.WARNING_ROUNDED
             else:
                 bg, fg, accent = c["card2"], c["text"], c["cyan"]
+                ico = ft.Icons.INFO_ROUNDED
             bar = ft.SnackBar(
                 content=ft.Row(
                     [
                         ft.Container(
-                            width=4, height=26, border_radius=2, bgcolor=accent
+                            width=4, height=24, border_radius=2, bgcolor=accent
                         ),
-                        ft.Text(str(msg), color=fg, size=13, expand=True),
+                        ft.Icon(ico, size=16, color=accent),
+                        ft.Text(str(msg), color=fg, size=12, expand=True),
                     ],
-                    spacing=10,
+                    spacing=8,
                     vertical_alignment=ft.CrossAxisAlignment.CENTER,
                 ),
+                behavior=ft.SnackBarBehavior.FLOATING,
+                width=380,
+                show_close_icon=True,
+                close_icon_color=fg,
+                elevation=6,
                 bgcolor=bg,
                 shape=ft.RoundedRectangleBorder(radius=RADIUS_MD),
                 open=True,
@@ -572,12 +592,21 @@ class ScannerApp(
                 self._maybe_save_settings()
             elif not ctrl and k == "/":
                 self._focus_search()
-            elif not ctrl and k in ("ArrowDown", "Down"):
+            elif not ctrl and k in ("ArrowDown", "Down", "J"):
                 self._kb_move(1)
-            elif not ctrl and k in ("ArrowUp", "Up"):
+            elif not ctrl and k in ("ArrowUp", "Up", "K"):
                 self._kb_move(-1)
+            elif not ctrl and k in (" ", "Space"):
+                if hasattr(self, "_kb_toggle_watchlist"):
+                    self._kb_toggle_watchlist()
             elif not ctrl and k == "Enter":
-                self._kb_open()
+                if not self._kb_active(allow_detail=True):
+                    return
+                detail_t = getattr(self, "_detail_ticker", None)
+                if detail_t and self.settings.get("openbar_enabled"):
+                    self._open_in_openbar(detail_t)
+                else:
+                    self._kb_open()
             elif not ctrl and k == "Escape":
                 self._kb_escape()
         except Exception:
@@ -623,7 +652,7 @@ class ScannerApp(
 
     def _palette_actions(self):
         run_label = "Stop scan" if self.scanning else "Run scan"
-        return [
+        actions = [
             PaletteAction(
                 "go-dashboard",
                 "Go to Dashboard",
@@ -686,6 +715,21 @@ class ScannerApp(
                 lambda: self._prune_price_cache(),
             ),
         ]
+        for r in (getattr(self, "results", None) or [])[:200]:
+            t = r.get("ticker")
+            if not t:
+                continue
+            sc = r.get("total", 0) or 0
+            rt = r.get("combined_rating", "")
+            actions.append(
+                PaletteAction(
+                    f"ticker-{t}",
+                    f"{t}",
+                    f"{sc:.0f} · {rt}",
+                    lambda tok=t: self._show_stock_detail(tok),
+                )
+            )
+        return actions
 
     def _open_palette(self):
         """Command palette dialog (Ctrl+K): fuzzy filter, Enter runs."""
@@ -888,7 +932,9 @@ class ScannerApp(
         price_cb = getattr(self, "price_filter_cb", None)
         if price_cb is not None:
             price_cb.label = f"Hide stocks below {p.currency}100"
-            price_cb.tooltip = f"Hide rows whose last close price is under {p.currency}100"
+            price_cb.tooltip = (
+                f"Hide rows whose last close price is under {p.currency}100"
+            )
         if getattr(self, "market_label", None) is not None:
             self.market_label.value = p.hero_label
         self._last_market = None
@@ -1491,9 +1537,7 @@ class ScannerApp(
         if rows:
             self._restore_saved_results(rows)
 
-    def _clear_results(
-        self, e=None, *, update: bool = True, persist: bool = True
-    ):
+    def _clear_results(self, e=None, *, update: bool = True, persist: bool = True):
         with self._results_lock:
             self.results = []
             self.all_results = []
@@ -1503,6 +1547,8 @@ class ScannerApp(
             self._row_pool.clear()
         if hasattr(self, "_row_cells"):
             self._row_cells.clear()
+        self._detail_ticker = None
+        self._detail_watchlist_cb = None
         self._clear_selection_and_charts()
         for attr in (
             "table_column",
@@ -1521,6 +1567,9 @@ class ScannerApp(
         self.table_column.controls.clear()
         self.chart_holder.visible = False
         self.empty_label.visible = True
+        hero = getattr(self, "hero", None)
+        if hero is not None:
+            hero.visible = True
         self.table_column.controls.append(self.empty_label)
         self.result_count_label.value = "no scan yet"
         self._update_summary([])

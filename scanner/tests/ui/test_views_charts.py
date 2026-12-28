@@ -203,8 +203,26 @@ class TestBuildCandlestickChart:
             isinstance(s, CanvasPath) and s.paint is not None for s in canvas.shapes
         )
         assert any(s.paint.stroke_dash_pattern for s in canvas.shapes)
-        # Batched: 5 gridlines + 2 vol + 2 wicks + 2 bodies + 2 MAs + 1 POC = 14 paths
+        # Batched: 5 gridlines + 1 divider + 2 vol + 2 wicks + 2 bodies + 2 MAs + 1 POC = 15 paths
         assert 10 <= len(canvas.shapes) <= 16
+
+    def test_poc_label_nudged_away_from_close_pill(self):
+        c = THEMES["dark"]
+        df = _sample_ohlcv(20)
+        last_close = float(df["close"].iloc[-1])
+        w = build_candlestick_chart(df, c=c, poc=last_close, price_decimals=2)
+        controls = w.content.controls
+        poc_lbl = next(
+            x for x in controls if isinstance(x, ft.Text) and x.value == "POC"
+        )
+        close_pill = next(
+            x
+            for x in controls
+            if isinstance(x, ft.Container)
+            and isinstance(x.content, ft.Text)
+            and x.content.value == f"{last_close:,.2f}"
+        )
+        assert abs(poc_lbl.top - close_pill.top) >= 16
 
     def test_handles_flat_prices_and_zero_volume(self):
         c = THEMES["dark"]
@@ -212,3 +230,91 @@ class TestBuildCandlestickChart:
         w = build_candlestick_chart(df, c=c, poc=100.0)
         canvas = next(x for x in w.content.controls if isinstance(x, Canvas))
         assert canvas.shapes
+
+    def test_crosshair_index_bounds_and_markers(self):
+        from scanner.ui.views_charts import crosshair_index
+
+        assert crosshair_index(49.0, 50.0, 200.0, 10) is None
+        assert crosshair_index(251.0, 50.0, 200.0, 10) is None
+        assert crosshair_index(50.0, 50.0, 200.0, 10) == 0
+        assert crosshair_index(250.0, 50.0, 200.0, 10) == 9
+        assert crosshair_index(100.0, 50.0, 200.0, 0) is None
+
+        c = THEMES["dark"]
+        df = _sample_ohlcv(15)
+        w = build_candlestick_chart(
+            df,
+            c=c,
+            poc=110.0,
+            cross_indices=[(3, "bull"), (10, "bear")],
+        )
+        assert any(isinstance(x, ft.GestureDetector) for x in w.content.controls)
+        canvas = next(x for x in w.content.controls if isinstance(x, Canvas))
+        assert len(canvas.shapes) >= 12
+
+    def test_zoom_and_pan_viewport_helpers(self):
+        from scanner.ui.views_charts import pan_viewport, zoom_viewport
+
+        s, e = zoom_viewport(20, 60, 100, zoom_in=True, anchor_ratio=0.5)
+        assert e - s == 32
+        assert s > 20 and e < 60
+
+        s_min, e_min = zoom_viewport(40, 52, 100, zoom_in=True, min_bars=12)
+        assert e_min - s_min == 12
+
+        s_out, e_out = zoom_viewport(0, 95, 100, zoom_in=False)
+        assert (s_out, e_out) == (0, 100)
+
+        assert pan_viewport(10, 30, 100, -20) == (0, 20)
+        assert pan_viewport(80, 100, 100, 15) == (80, 100)
+        assert pan_viewport(20, 40, 100, 5) == (25, 45)
+
+    def test_candlestick_live_zoom_pan_and_hide_old_pill(self):
+        c = THEMES["dark"]
+        df = _sample_ohlcv(50)
+        actions: dict = {}
+        w = build_candlestick_chart(
+            df,
+            c=c,
+            price_decimals=2,
+            initial_bars=20,
+            controls_out=actions,
+        )
+        gd = next(x for x in w.content.controls if isinstance(x, ft.GestureDetector))
+        assert gd.on_scroll is not None
+        assert gd.on_horizontal_drag_update is not None
+        assert gd.on_double_tap is not None
+        assert {"zoom_in", "zoom_out", "reset"} <= set(actions)
+
+        # Latest-close pill visible at right edge
+        last_str = f"{float(df['close'].iloc[-1]):,.2f}"
+        assert any(
+            isinstance(x, ft.Container)
+            and isinstance(x.content, ft.Text)
+            and x.content.value == last_str
+            for x in w.content.controls
+        )
+
+        # Pan left into history -> hides latest-close pill
+        drag_ev = type(
+            "E",
+            (),
+            {"local_delta": type("D", (), {"x": 200.0})(), "primary_delta": 200.0},
+        )()
+        gd.on_horizontal_drag_start(None)
+        gd.on_horizontal_drag_update(drag_ev)
+        assert not any(
+            isinstance(x, ft.Container)
+            and isinstance(x.content, ft.Text)
+            and x.content.value == last_str
+            for x in w.content.controls
+        )
+
+        # Reset restores latest-close pill
+        gd.on_double_tap(None)
+        assert any(
+            isinstance(x, ft.Container)
+            and isinstance(x.content, ft.Text)
+            and x.content.value == last_str
+            for x in w.content.controls
+        )

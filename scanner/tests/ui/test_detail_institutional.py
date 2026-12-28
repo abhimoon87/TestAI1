@@ -117,7 +117,7 @@ class TestInstitutionalCardRender:
         outer = panel.content
         assert len(outer.controls) == 3  # header, main row, card section
         main_row = outer.controls[1]
-        assert any("Why this trade?" in _texts(c) for c in main_row.controls)
+        assert any("WHY THIS TRADE" in _texts(c) for c in main_row.controls)
         assert "Institutional Positioning" in _texts(outer.controls[2])
         assert "Institutional Positioning" not in _texts(main_row)
 

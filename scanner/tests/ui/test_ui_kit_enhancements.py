@@ -74,10 +74,8 @@ class TestShadowPresets:
     """Test the new shadow preset functions."""
 
     def test_card_shadow_returns_list(self):
-        """_card_shadow should return a list of BoxShadow."""
-        shadows = _card_shadow()
-        assert isinstance(shadows, list)
-        assert len(shadows) == 2
+        """_card_shadow returns an empty list in the flat Obsidian theme."""
+        assert _card_shadow() == []
 
     def test_card_shadow_has_correct_structure(self):
         """_card_shadow should have blur_radius, spread_radius, offset, color."""
@@ -89,16 +87,16 @@ class TestShadowPresets:
             assert hasattr(shadow, 'color')
 
     def test_deep_shadow_returns_list(self):
-        """_deep_shadow should return a list of BoxShadow."""
+        """_deep_shadow keeps a single neutral overlay shadow."""
         shadows = _deep_shadow()
         assert isinstance(shadows, list)
-        assert len(shadows) == 2
+        assert len(shadows) == 1
 
     def test_deep_shadow_deeper_than_card(self):
-        """_deep_shadow should have larger blur than _card_shadow."""
+        """_deep_shadow adds lift over flat _card_shadow."""
         card = _card_shadow()
         deep = _deep_shadow()
-        assert deep[0].blur_radius > card[0].blur_radius
+        assert len(deep) > len(card)
 
     def test_soft_glow_returns_list(self):
         """_soft_glow should return a list of BoxShadow."""
@@ -112,10 +110,8 @@ class TestShadowPresets:
         assert shadows[0].color == "#ff0000" or shadows[0].color == "#ffff0000"  # flet may parse differently
 
     def test_neon_glow_returns_list(self):
-        """_neon_glow should return a list of BoxShadow."""
-        shadows = _neon_glow("#10b981")
-        assert isinstance(shadows, list)
-        assert len(shadows) == 1
+        """_neon_glow is disabled (empty list) in the flat Obsidian theme."""
+        assert _neon_glow("#10b981") == []
 
     def test_inner_glow_returns_list(self):
         """_inner_glow should return a list of BoxShadow with INNER blur style."""
@@ -148,16 +144,12 @@ class TestGlowEffects:
         assert shadows[0].spread_radius == 0
 
     def test_depth_returns_list(self):
-        """depth should return a list of BoxShadow."""
-        shadows = depth()
-        assert isinstance(shadows, list)
-        assert len(shadows) == 2
+        """depth returns an empty list in the flat Obsidian theme."""
+        assert depth() == []
 
     def test_depth_has_inner_highlight(self):
-        """depth should have an inner top highlight shadow."""
-        shadows = depth()
-        # The second shadow should be an inner shadow
-        assert shadows[1].blur_style.name == "INNER" or shadows[1].blur_style == 1
+        """depth omits inner bevel highlights in the flat Obsidian theme."""
+        assert depth() == []
 
 
 class TestGradientHelpers:
@@ -309,14 +301,15 @@ class TestThemedDropdown:
         c = THEMES["dark"]
         dropdown = themed_dropdown(options=[1, 2, 3], value=1, c=c)
         assert dropdown.width == 160
-        assert dropdown.height == 42
+        assert dropdown.height == 44
 
     def test_dropdown_colors(self):
         """Themed dropdown should use theme colors."""
         from scanner.shared.themes import THEMES
         c = THEMES["dark"]
         dropdown = themed_dropdown(options=[1, 2, 3], value=1, c=c)
-        assert dropdown.bgcolor == c["option_bg"]
+        assert dropdown.bgcolor == c["card2"]
+        assert dropdown.fill_color == c["card"]
         assert dropdown.color == c["text"]
         assert dropdown.border_color == c["border"]
 
@@ -328,8 +321,8 @@ class TestGlassEffects:
         """_glass_bg should return a color string."""
         result = _glass_bg()
         assert isinstance(result, str)
-        # Should be translucent white
-        assert "0.065" in result or "65" in result
+        # Should be subtle translucent white
+        assert "0.03" in result or "white" in result
 
     def test_glass_card_return_gradient(self):
         """_glass_card should return a LinearGradient."""

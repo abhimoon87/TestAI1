@@ -99,7 +99,7 @@ class TestBuildDashboard:
 
         hero_row = app.hero.content
         pill = next(
-            c for c in hero_row.controls if getattr(c, "gradient", None) is not None
+            c for c in hero_row.controls if isinstance(c, ft.Container) and c.expand
         )
         assert app.market_slot in hero_row.controls
         assert _has(pill, app.hero_text_col)
@@ -113,6 +113,7 @@ class TestBuildDashboard:
         row = app._build_insight_stats()
         assert len(row.controls) == 4
         assert set(app.summary_cards) == {"avg", "high", "bull", "bear"}
+        assert all(isinstance(v, ft.Text) for v in app.summary_cards.values())
 
 
 class TestBuildSettingsView:
@@ -807,11 +808,11 @@ class TestInsightStrip:
         )
         gd = chart.content
         assert isinstance(gd, ft.GestureDetector)
-        bar_w = (520 - 36 - 12) / 10
+        bar_w = (520 - 10 - 12) / 10
         tap = lambda x: type("E", (), {"local_position": type("P", (), {"x": x})()})()
-        gd.on_tap_down(tap(36 + 6.5 * bar_w))
+        gd.on_tap_down(tap(10 + 6.5 * bar_w))
         assert got == [6]
-        gd.on_tap_down(tap(10))  # outside the plot — ignored
+        gd.on_tap_down(tap(5))  # outside the plot — ignored
         assert got == [6]
 
     def test_histogram_without_callback_has_no_gesture_wrapper(self):
@@ -1557,8 +1558,9 @@ class TestUxPolish:
         col = app.empty_label.content
         texts = [ctl.value for ctl in col.controls if isinstance(ctl, ft.Text)]
         assert "No results yet" in texts
-        assert "or press Ctrl+R" in texts
-        buttons = [ctl for ctl in col.controls if isinstance(ctl, ft.Button)]
+        assert any("Ctrl+R" in t for t in texts)
+        action_row = next(ctl for ctl in col.controls if isinstance(ctl, ft.Row))
+        buttons = [ctl for ctl in action_row.controls if isinstance(ctl, ft.Button)]
         assert len(buttons) == 1
         clicked = []
         monkeypatch.setattr(app, "_on_action_click", lambda *a, **k: clicked.append(1))
@@ -1852,12 +1854,13 @@ class TestInstFilterCheckboxLayout:
         app._build_ui()
         cb = app.inst_filter_cb
         assert cb.label == "Show stocks with FII/DII data"
-        controls = app.section_header.content.controls
-        idx_cb = controls.index(cb)
-        titles = [
-            c for c in controls if isinstance(c, ft.Text) and c.value == "Scan Results"
-        ]
-        assert titles and controls.index(titles[0]) < idx_cb
+        rows = app.section_header.content.controls
+        top_row = rows[0].controls
+        chip_row = rows[1].controls
+        assert any(
+            isinstance(c, ft.Text) and c.value == "Scan Results" for c in top_row
+        )
+        assert cb in chip_row
         assert cb.on_change is not None
 
 
@@ -1869,12 +1872,12 @@ class TestSettingsSaveAndCsvExport:
         app._build_ui()
         app._build_settings_view()
         saved = {}
-        monkeypatch.setattr(
-            store_mod, "save_settings", lambda s: saved.update(s)
-        )
+        monkeypatch.setattr(store_mod, "save_settings", lambda s: saved.update(s))
         toasts = []
         app._toast = lambda msg, kind="info": toasts.append((msg, kind))
-        monkeypatch.setattr(app, "_show_view", lambda name: toasts.append(("view", name)))
+        monkeypatch.setattr(
+            app, "_show_view", lambda name: toasts.append(("view", name))
+        )
 
         # Reject out-of-range fast_ma_len (< 2)
         app._settings_inputs["fast_ma_len"].value = "1"
@@ -1962,7 +1965,8 @@ class TestSettingsSaveAndCsvExport:
         app.universe_dd = type("DD", (), {"value": ""})()
         seen = []
         app._audit_report = lambda u: (
-            seen.append(u) or {
+            seen.append(u)
+            or {
                 "unannotated_stale": [],
                 "annotated_stale": [],
                 "missing": [],

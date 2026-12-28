@@ -33,13 +33,14 @@ RADIUS_XXXL = 24  # heroic panels / splash screens
 # ── Font-size roles (named scale; ad-hoc sizes predate this) ────────
 # Used by restyled surfaces — a full sweep of every ``size=`` literal
 # is deliberate debt, not a goal.
-FS_XS = 9  # eyebrow / micro labels
+FS_XS = 10  # eyebrow / micro labels (raised floor for HiDPI clarity)
 FS_BASE = 11  # body, table cells
 FS_MD = 12  # secondary UI
 FS_LG = 13  # primary UI
 FS_XL = 16  # card titles
 FS_2XL = 18  # detail ticker
 FS_HERO = 21  # hero headline
+FONT_NUM = "Consolas"  # aligned numeric readouts in chart axes & HUD
 
 # ── Responsive width tiers ──────────────────────────────────────────
 # Window floor is 1280 (app.py): compact = 1280–1399, standard =
@@ -60,6 +61,7 @@ def width_tier(w) -> str:
         if w >= cut:
             return tier
     return TIER_COMPACT
+
 
 # Columns dropped as the window narrows, in hide order (tail of
 # RESULT_COLS only — the positional row specials at indexes 0/1/3/4/6
@@ -84,13 +86,17 @@ def hidden_cols(tier) -> frozenset[str]:
     return frozenset(_HIDDEN_AT_TIER.get(tier, ()))
 
 
-def shimmer_cell(width: int = 100, height: int = 14) -> ft.Container:
+def shimmer_cell(
+    width: int = 100, height: int = 14, *, reduce_motion: bool = False
+) -> ft.Container:
     """A single shimmer skeleton block for loading placeholders."""
     return ft.Container(
         width=width,
         height=height,
         bgcolor=ft.Colors.with_opacity(0.08, ft.Colors.WHITE),
         border_radius=RADIUS_SM,
+        opacity=1.0 if reduce_motion else 0.72,
+        animate_opacity=None if reduce_motion else ANIM_NORMAL,
     )
 
 
@@ -113,62 +119,55 @@ def _border_all(width: float, color: str) -> ft.Border:
 
 
 def _glass_bg() -> str:
-    """Translucent white fill for frosted-glass cards."""
-    return ft.Colors.with_opacity(0.065, ft.Colors.WHITE)
+    """Subtle translucent fill for flat obsidian surfaces."""
+    return ft.Colors.with_opacity(0.03, ft.Colors.WHITE)
 
 
 def _glass_card() -> ft.LinearGradient:
-    """Frosted-glass gradient for card backgrounds."""
+    """Flat subtle surface wash."""
+    wash = ft.Colors.with_opacity(0.03, ft.Colors.WHITE)
     return ft.LinearGradient(
         begin=ft.Offset(0.0, 0.0),
         end=ft.Offset(0.0, 1.0),
-        colors=[
-            ft.Colors.with_opacity(0.08, ft.Colors.WHITE),
-            ft.Colors.with_opacity(0.02, ft.Colors.WHITE),
-        ],
+        colors=[wash, wash],
     )
 
 
 def _glass_border() -> ft.Border:
-    side = ft.BorderSide(width=1, color=ft.Colors.with_opacity(0.12, ft.Colors.WHITE))
+    side = ft.BorderSide(width=1, color=ft.Colors.with_opacity(0.07, ft.Colors.WHITE))
     return ft.Border(top=side, bottom=side, left=side, right=side)
 
 
 def _card_shadow() -> list[ft.BoxShadow]:
-    return [
-        ft.BoxShadow(
-            blur_radius=26,
-            spread_radius=-4,
-            offset=ft.Offset(0, 6),
-            color=ft.Colors.with_opacity(0.6, ft.Colors.BLACK),
-        ),
-        ft.BoxShadow(blur_radius=40, spread_radius=-6, color="#10b98126"),
-    ]
+    return []
 
 
 def _deep_shadow() -> list[ft.BoxShadow]:
-    """Deeper, softer shadow for pronounced card lift."""
+    """Soft neutral drop shadow reserved for floating overlays only."""
     return [
         ft.BoxShadow(
-            blur_radius=48,
-            spread_radius=-6,
-            offset=ft.Offset(0, 12),
-            color=ft.Colors.with_opacity(0.7, ft.Colors.BLACK),
+            blur_radius=24,
+            spread_radius=-4,
+            offset=ft.Offset(0, 8),
+            color=ft.Colors.with_opacity(0.55, ft.Colors.BLACK),
         ),
-        ft.BoxShadow(blur_radius=64, spread_radius=-8, color="#10b9811a"),
     ]
 
 
-def _soft_glow(color: str, blur: int = 26, spread: int = -4) -> list[ft.BoxShadow]:
-    """Subtle offset glow for interactive elements."""
-    return [ft.BoxShadow(blur_radius=blur, spread_radius=spread, offset=ft.Offset(0, 6), color=color)]
+def _soft_glow(color: str, blur: int = 16, spread: int = -4) -> list[ft.BoxShadow]:
+    """Restrained elevation shadow."""
+    return [
+        ft.BoxShadow(
+            blur_radius=blur, spread_radius=spread, offset=ft.Offset(0, 4), color=color
+        )
+    ]
 
 
 def _neon_glow(color: str, blur: int = 12) -> list[ft.BoxShadow]:
-    return [ft.BoxShadow(blur_radius=blur, color=color)]
+    return []
 
 
-# ── Report-parity depth helpers (Flet 1.0.4, spike-verified) ────────
+# ── Surface helpers (Flet 1.1.4) ────────────────────────────────────
 # Canvas Paint.gradient crashes the render tree — gradients live on
 # Containers only. letter_spacing rides TextStyle, not Text directly.
 
@@ -182,31 +181,18 @@ def grad_v(colors: list[str], begin=(0.0, 0.0), end=(0.0, 1.0)) -> ft.LinearGrad
     )
 
 
-def depth(color: str = "#00000052") -> list[ft.BoxShadow]:
-    """Drop shadow + inset top highlight — the report's lifted-card look."""
-    return [
-        ft.BoxShadow(
-            blur_radius=26,
-            spread_radius=-4,
-            offset=ft.Offset(0, 8),
-            color=color,
-        ),
-        ft.BoxShadow(
-            blur_style=ft.BlurStyle.INNER,
-            blur_radius=6,
-            offset=ft.Offset(0, 1),
-            color=ft.Colors.with_opacity(0.06, ft.Colors.WHITE),
-        ),
-    ]
+def depth(color: str = "#00000033") -> list[ft.BoxShadow]:
+    """Minimal neutral shadow (no colored glow or inner bevel)."""
+    return []
 
 
-def glow(color: str, blur: int = 26, spread: int = -4) -> list[ft.BoxShadow]:
-    """Offset glow shadow (hover cards, RUN button, bars, gauges)."""
+def glow(color: str, blur: int = 16, spread: int = -4) -> list[ft.BoxShadow]:
+    """Subtle focus ring shadow (used on active search input)."""
     return [
         ft.BoxShadow(
             blur_radius=blur,
             spread_radius=spread,
-            offset=ft.Offset(0, 6),
+            offset=ft.Offset(0, 2),
             color=color,
         )
     ]
@@ -287,11 +273,11 @@ def themed_dropdown(
     value,
     c: dict,
     width: int = 160,
-    height: int = 42,
+    height: int = 44,
     on_select=None,
     on_change=None,
 ) -> ft.Dropdown:
-    """Theme-consistent dropdown shared by settings/backtest/layout.
+    """Theme-consistent flat Obsidian dropdown shared across the app.
 
     This Flet version's ``Dropdown`` only accepts ``on_select`` — an
     ``on_change`` handler is mapped onto it so callers keep working.
@@ -302,13 +288,32 @@ def themed_dropdown(
         value=value,
         width=width,
         height=height,
-        text_size=13,
-        bgcolor=c["option_bg"],
+        text_size=12,
+        filled=True,
+        fill_color=c["card"],
+        hover_color=c["row_hover"],
+        bgcolor=c["card2"],
         color=c["text"],
         border_color=c["border"],
         border_width=1,
-        border_radius=RADIUS_MD,
-        focused_border_color=c["purple"],
+        border_radius=RADIUS_SM,
+        focused_border_color=c["green"],
+        focused_border_width=1,
+        # Keep vertical padding neutral so Flutter centers text and chevron together.
+        content_padding=_padding_only(left=12, right=4),
+        trailing_icon=ft.Icon(
+            ft.Icons.KEYBOARD_ARROW_DOWN_ROUNDED, size=18, color=c["text_dim"]
+        ),
+        selected_trailing_icon=ft.Icon(
+            ft.Icons.KEYBOARD_ARROW_UP_ROUNDED, size=18, color=c["green"]
+        ),
+        menu_style=ft.MenuStyle(
+            bgcolor=c["card2"],
+            elevation=6,
+            padding=_padding_only(top=4, bottom=4),
+            side=ft.BorderSide(1, c["border_light"]),
+            shape=ft.RoundedRectangleBorder(radius=RADIUS_SM),
+        ),
         on_select=handler,
     )
 

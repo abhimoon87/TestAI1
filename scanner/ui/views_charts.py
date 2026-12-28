@@ -9,6 +9,7 @@ Charts use the Aurora v3 dark theme tokens passed via the ``c`` dict.
 
 import logging
 import math
+import time
 
 import flet as ft
 from flet.canvas import Canvas, Path
@@ -16,7 +17,16 @@ from flet.controls.alignment import Alignment
 
 from ..shared.constants import score_of as _score_of
 from ..shared.detail_specs import SCORE_CATS
-from .ui_kit import RADIUS_LG, _border_all, _padding_only, depth, glow, score_color
+from .ui_kit import (
+    FONT_NUM,
+    RADIUS_LG,
+    RADIUS_SM,
+    _border_all,
+    _padding_only,
+    depth,
+    glow,
+    score_color,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -51,7 +61,7 @@ def build_score_histogram(
     if max_count == 0:
         max_count = 1
 
-    pad_left, pad_right = 36, 12
+    pad_left, pad_right = 10, 12
     # Slim strips keep just enough room for the count/axis labels.
     pad_top = 24 if height >= 100 else 18
     pad_bottom = 22 if height >= 100 else 15
@@ -79,7 +89,7 @@ def build_score_histogram(
                     Path.Close(),
                 ],
                 paint=ft.Paint(
-                    color=ft.Colors.with_opacity(0.06, c["text_faint"]),
+                    color=ft.Colors.with_opacity(0.04, ft.Colors.WHITE),
                     style=ft.PaintingStyle.FILL,
                 ),
             )
@@ -107,24 +117,6 @@ def build_score_histogram(
                     paint=ft.Paint(color=color, style=ft.PaintingStyle.FILL),
                 )
             )
-            # Gloss strip across the bar top — fake gradient (canvas
-            # Paint.gradient kills the render tree in Flet 1.0.4).
-            if bar_h >= 10:
-                shapes.append(
-                    Path(
-                        elements=[
-                            Path.MoveTo(x0 + r + 1, y0),
-                            Path.LineTo(x1 - r - 1, y0),
-                            Path.LineTo(x1 - r - 1, y0 + 2),
-                            Path.LineTo(x0 + r + 1, y0 + 2),
-                            Path.Close(),
-                        ],
-                        paint=ft.Paint(
-                            color=ft.Colors.with_opacity(0.3, ft.Colors.WHITE),
-                            style=ft.PaintingStyle.FILL,
-                        ),
-                    )
-                )
 
         # Count label: inside tall bars (keeps the top band clear for
         # the threshold tag), above the bar when it's too short.
@@ -394,6 +386,52 @@ def _ma_polyline_shapes(
     return shapes
 
 
+def crosshair_index(x: float, pad_l: float, chart_w: float, n: int) -> int | None:
+    """Map a local hover ``x`` pixel coordinate to a candle index in ``[0, n-1]``."""
+    if n <= 0 or chart_w <= 0 or x < pad_l or x > pad_l + chart_w:
+        return None
+    idx = int(((x - pad_l) / chart_w) * n)
+    return max(0, min(n - 1, idx))
+
+
+def zoom_viewport(
+    start: int,
+    end: int,
+    total: int,
+    *,
+    zoom_in: bool,
+    anchor_ratio: float = 0.5,
+    min_bars: int = 12,
+) -> tuple[int, int]:
+    """Zoom visible ``[start, end)`` bar window around ``anchor_ratio``."""
+    if total <= 0:
+        return 0, 0
+    min_b = min(min_bars, total)
+    s = max(0, min(start, total - 1))
+    e = max(s + 1, min(end, total))
+    span = e - s
+    if zoom_in:
+        new_span = max(min_b, int(round(span * 0.8)))
+        if new_span == span and span > min_b:
+            new_span = max(min_b, span - 1)
+    else:
+        new_span = min(total, max(span + 2, int(round(span * 1.25))))
+    ratio = max(0.0, min(1.0, float(anchor_ratio)))
+    anchor = s + ratio * span
+    new_s = int(round(anchor - ratio * new_span))
+    new_s = max(0, min(new_s, total - new_span))
+    return new_s, new_s + new_span
+
+
+def pan_viewport(start: int, end: int, total: int, delta_bars: int) -> tuple[int, int]:
+    """Shift visible ``[start, end)`` window by ``delta_bars``, clamped to ``[0, total]``."""
+    if total <= 0:
+        return 0, 0
+    span = max(1, min(end - start, total))
+    new_s = max(0, min(start + delta_bars, total - span))
+    return new_s, new_s + span
+
+
 def build_candlestick_chart(
     df,
     c: dict | None = None,
@@ -403,12 +441,15 @@ def build_candlestick_chart(
     fast_label: str = "Fast MA",
     slow_label: str = "Slow MA",
     poc: float | None = None,
+    cross_indices: list[tuple[int, str]] | None = None,
     width: int = 600,
     height: int = 280,
     price_decimals: int = 0,
     fallback_closes: list[float] | None = None,
+    initial_bars: int | None = None,
+    controls_out: dict | None = None,
 ) -> ft.Container:
-    """Canvas OHLCV candlestick chart with volume bars, MAs and POC line.
+    """Interactive OHLCV candlestick chart with volume, MAs, POC, zoom & pan.
 
     Falls back to ``build_price_chart`` if ``df`` is missing OHLC columns
     (e.g. close-only Market Lens fallback frames) or has fewer than 2 rows.
@@ -418,10 +459,11 @@ def build_candlestick_chart(
 
     cols = set(df.columns) if df is not None and hasattr(df, "columns") else set()
     has_ohlc = {"open", "high", "low", "close"}.issubset(cols)
-    rows: list[tuple[float, float, float, float, float]] = []
-    idx_labels: list[str] = []
-    fast_vals: list[float | None] = []
-    slow_vals: list[float | None] = []
+    all_rows: list[tuple[float, float, float, float, float]] = []
+    all_idx_labels: list[str] = []
+    all_fast_vals: list[float | None] = []
+    all_slow_vals: list[float | None] = []
+    kept_map: dict[int, int] = {}
 
     if has_ohlc and len(df) >= 2:
         has_vol = "volume" in cols
@@ -449,12 +491,14 @@ def build_candlestick_chart(
             if o is None or h is None or lo_v is None or cl is None:
                 continue
             v = _safe_float(vols[i])
-            rows.append((o, h, lo_v, cl, v if v is not None and v > 0 else 0.0))
-            fast_vals.append(_safe_float(f_raw[i]) if f_raw is not None else None)
-            slow_vals.append(_safe_float(s_raw[i]) if s_raw is not None else None)
-            idx_labels.append(str(raw_idx[i]))
+            kept_map[i] = len(all_rows)
+            all_rows.append((o, h, lo_v, cl, v if v is not None and v > 0 else 0.0))
+            all_fast_vals.append(_safe_float(f_raw[i]) if f_raw is not None else None)
+            all_slow_vals.append(_safe_float(s_raw[i]) if s_raw is not None else None)
+            all_idx_labels.append(str(raw_idx[i]))
 
-    if len(rows) < 2:
+    total_n = len(all_rows)
+    if total_n < 2:
         fb = fallback_closes
         if not fb and "close" in cols:
             fb = [
@@ -470,198 +514,489 @@ def build_candlestick_chart(
             title="",
         )
 
-    pad_l = 48 if price_decimals > 0 else 44
-    pad_r, pad_t, pad_b = 30, 10, 20
+    all_cross_indices = [
+        (kept_map[idx], kind) for idx, kind in (cross_indices or []) if idx in kept_map
+    ]
+
+    pad_l = 56 if price_decimals > 0 else 50
+    pad_r, pad_t, pad_b = 64, 12, 22
     chart_w = max(width - pad_l - pad_r, 40)
     total_h = max(height - pad_t - pad_b, 60)
     price_h = total_h * 0.76
     vol_top = pad_t + price_h + total_h * 0.06
     vol_h = total_h * 0.18
-
-    n = len(rows)
-    step = chart_w / n
-    body_w = max(1.0, min(10.0, step * 0.68))
-
-    hi = max(r[1] for r in rows)
-    lo = min(r[2] for r in rows)
-    for fv in fast_vals + slow_vals:
-        if fv is not None:
-            hi = max(hi, fv)
-            lo = min(lo, fv)
     poc_v = _safe_float(poc)
-    span = (hi - lo) or 1.0
-    vol_max = max((r[4] for r in rows), default=0.0) or 1.0
-
-    def _x(i: int) -> float:
-        return pad_l + (i + 0.5) * step
-
-    def _y(val: float) -> float:
-        return pad_t + price_h - ((val - lo) / span) * price_h
 
     up_c = c.get("green", "#10b981")
     dn_c = c.get("red", "#f87171")
-    grid_c = ft.Colors.with_opacity(0.08, c.get("text_faint", "#5a7a6a"))
+    grid_c = ft.Colors.with_opacity(0.05, ft.Colors.WHITE)
     faint_c = c.get("text_faint", "#5a7a6a")
 
-    shapes: list[Path] = []
-    labels: list[ft.Text] = []
+    init_start = (
+        max(0, total_n - int(initial_bars))
+        if initial_bars is not None and initial_bars > 0
+        else 0
+    )
+    if total_n - init_start < 2:
+        init_start = max(0, total_n - 2)
+    vp = {"start": init_start, "end": total_n, "scroll_ts": 0.0, "drag_acc": 0.0}
+    cur_view: dict = {
+        "rows": all_rows,
+        "idx_labels": all_idx_labels,
+        "fast_vals": all_fast_vals,
+        "slow_vals": all_slow_vals,
+        "step": chart_w / total_n,
+    }
 
-    # ── Horizontal gridlines & Y-axis price labels ──────────────────
-    for i in range(5):
-        val = lo + span * i / 4
-        y = _y(val)
+    def _fmt_date(raw: str) -> str:
+        s = raw.split(" ")[0].split("T")[0]
+        return s[2:] if len(s) == 10 and s[4] == "-" else s[:10]
+
+    cross_v = ft.Container(
+        width=1,
+        height=total_h,
+        bgcolor=ft.Colors.with_opacity(0.45, c.get("cyan", "#14b8a6")),
+        left=pad_l,
+        top=pad_t,
+        visible=False,
+    )
+    hud_txt = ft.Text(
+        "",
+        size=10,
+        font_family=FONT_NUM,
+        color=c.get("text", "#e8f5ee"),
+        max_lines=1,
+        overflow=ft.TextOverflow.ELLIPSIS,
+    )
+    hud_pill = ft.Container(
+        content=hud_txt,
+        bgcolor=ft.Colors.with_opacity(0.92, c.get("card2", "#1b2c24")),
+        border=_border_all(1, c.get("border_light", "#315646")),
+        border_radius=RADIUS_SM,
+        padding=_padding_only(left=6, right=6, top=2, bottom=2),
+        left=pad_l + 4,
+        right=pad_r + 4,
+        top=pad_t,
+        visible=False,
+    )
+    hover_state = {"ts": 0.0, "idx": -1}
+
+    def _build_viewport() -> tuple[list[Path], list[ft.Control]]:
+        s, e = vp["start"], vp["end"]
+        rows = all_rows[s:e]
+        idx_labels = all_idx_labels[s:e]
+        fast_vals = all_fast_vals[s:e]
+        slow_vals = all_slow_vals[s:e]
+        n = len(rows)
+        step = chart_w / n
+        body_w = max(1.0, min(10.0, step * 0.68))
+        cur_view.update(
+            rows=rows,
+            idx_labels=idx_labels,
+            fast_vals=fast_vals,
+            slow_vals=slow_vals,
+            step=step,
+        )
+
+        hi = max(r[1] for r in rows)
+        lo = min(r[2] for r in rows)
+        for fv in fast_vals + slow_vals:
+            if fv is not None:
+                hi = max(hi, fv)
+                lo = min(lo, fv)
+        span = (hi - lo) or 1.0
+        vol_max = max((r[4] for r in rows), default=0.0) or 1.0
+
+        def _x(i: int) -> float:
+            return pad_l + (i + 0.5) * step
+
+        def _y(val: float) -> float:
+            return pad_t + price_h - ((val - lo) / span) * price_h
+
+        shapes: list[Path] = []
+        labels: list[ft.Control] = []
+
+        # ── Horizontal gridlines & Y-axis price labels ──────────────────
+        for i in range(5):
+            val = lo + span * i / 4
+            y = _y(val)
+            shapes.append(
+                Path(
+                    elements=[Path.MoveTo(pad_l, y), Path.LineTo(pad_l + chart_w, y)],
+                    paint=ft.Paint(
+                        color=grid_c, stroke_width=1.0, style=ft.PaintingStyle.STROKE
+                    ),
+                )
+            )
+            labels.append(
+                ft.Text(
+                    f"{val:,.{price_decimals}f}",
+                    size=10,
+                    font_family=FONT_NUM,
+                    color=faint_c,
+                    left=2,
+                    top=y - 7,
+                )
+            )
+
+        # ── Volume pane hairline divider ────────────────────────────────
+        div_y = vol_top - 4
         shapes.append(
             Path(
-                elements=[Path.MoveTo(pad_l, y), Path.LineTo(pad_l + chart_w, y)],
+                elements=[
+                    Path.MoveTo(pad_l, div_y),
+                    Path.LineTo(pad_l + chart_w, div_y),
+                ],
                 paint=ft.Paint(
                     color=grid_c, stroke_width=1.0, style=ft.PaintingStyle.STROKE
                 ),
             )
         )
-        labels.append(
-            ft.Text(
-                f"{val:,.{price_decimals}f}",
-                size=8,
-                color=faint_c,
-                left=2,
-                top=y - 6,
-            )
-        )
 
-    # ── Volume bars (batched into up/down Paths) ────────────────────
-    if any(r[4] > 0 for r in rows):
-        half_v = max(0.5, body_w / 2)
-        vol_up: list[Path.PathElement] = []
-        vol_dn: list[Path.PathElement] = []
-        for i, (o, _h, _l, cl, vol) in enumerate(rows):
-            if vol <= 0:
-                continue
+        # ── Volume bars (batched into up/down Paths) ────────────────────
+        if any(r[4] > 0 for r in rows):
+            half_v = max(0.5, body_w / 2)
+            vol_up: list[Path.PathElement] = []
+            vol_dn: list[Path.PathElement] = []
+            for i, (o, _h, _l, cl, vol) in enumerate(rows):
+                if vol <= 0:
+                    continue
+                cx = _x(i)
+                bh = (vol / vol_max) * vol_h
+                y0 = vol_top + vol_h - bh
+                y1 = vol_top + vol_h
+                target = vol_up if cl >= o else vol_dn
+                target.extend(
+                    [
+                        Path.MoveTo(cx - half_v, y0),
+                        Path.LineTo(cx + half_v, y0),
+                        Path.LineTo(cx + half_v, y1),
+                        Path.LineTo(cx - half_v, y1),
+                        Path.Close(),
+                    ]
+                )
+            for elems, col in ((vol_up, up_c), (vol_dn, dn_c)):
+                if elems:
+                    shapes.append(
+                        Path(
+                            elements=elems,
+                            paint=ft.Paint(
+                                color=ft.Colors.with_opacity(0.32, col),
+                                style=ft.PaintingStyle.FILL,
+                            ),
+                        )
+                    )
+
+        # ── Candles (batched into up/down wick and body Paths) ──────────
+        half_b = body_w / 2
+        wick_up: list[Path.PathElement] = []
+        wick_dn: list[Path.PathElement] = []
+        body_up: list[Path.PathElement] = []
+        body_dn: list[Path.PathElement] = []
+        for i, (o, h, lo_v, cl, _vol) in enumerate(rows):
             cx = _x(i)
-            bh = (vol / vol_max) * vol_h
-            y0 = vol_top + vol_h - bh
-            y1 = vol_top + vol_h
-            target = vol_up if cl >= o else vol_dn
-            target.extend(
+            is_up = cl >= o
+            (wick_up if is_up else wick_dn).extend(
+                [Path.MoveTo(cx, _y(h)), Path.LineTo(cx, _y(lo_v))]
+            )
+            y_top = _y(max(o, cl))
+            y_bot = _y(min(o, cl))
+            if y_bot - y_top < 1.0:
+                y_bot = y_top + 1.0
+            (body_up if is_up else body_dn).extend(
                 [
-                    Path.MoveTo(cx - half_v, y0),
-                    Path.LineTo(cx + half_v, y0),
-                    Path.LineTo(cx + half_v, y1),
-                    Path.LineTo(cx - half_v, y1),
+                    Path.MoveTo(cx - half_b, y_top),
+                    Path.LineTo(cx + half_b, y_top),
+                    Path.LineTo(cx + half_b, y_bot),
+                    Path.LineTo(cx - half_b, y_bot),
                     Path.Close(),
                 ]
             )
-        for elems, col in ((vol_up, up_c), (vol_dn, dn_c)):
+        for elems, col in ((wick_up, up_c), (wick_dn, dn_c)):
             if elems:
                 shapes.append(
                     Path(
                         elements=elems,
                         paint=ft.Paint(
-                            color=ft.Colors.with_opacity(0.32, col),
-                            style=ft.PaintingStyle.FILL,
+                            color=col, stroke_width=1.0, style=ft.PaintingStyle.STROKE
                         ),
                     )
                 )
+        for elems, col in ((body_up, up_c), (body_dn, dn_c)):
+            if elems:
+                shapes.append(
+                    Path(
+                        elements=elems,
+                        paint=ft.Paint(color=col, style=ft.PaintingStyle.FILL),
+                    )
+                )
 
-    # ── Candles (batched into up/down wick and body Paths) ──────────
-    half_b = body_w / 2
-    wick_up: list[Path.PathElement] = []
-    wick_dn: list[Path.PathElement] = []
-    body_up: list[Path.PathElement] = []
-    body_dn: list[Path.PathElement] = []
-    for i, (o, h, lo_v, cl, _vol) in enumerate(rows):
-        cx = _x(i)
-        is_up = cl >= o
-        (wick_up if is_up else wick_dn).extend(
-            [Path.MoveTo(cx, _y(h)), Path.LineTo(cx, _y(lo_v))]
-        )
-        y_top = _y(max(o, cl))
-        y_bot = _y(min(o, cl))
-        if y_bot - y_top < 1.0:
-            y_bot = y_top + 1.0
-        (body_up if is_up else body_dn).extend(
-            [
-                Path.MoveTo(cx - half_b, y_top),
-                Path.LineTo(cx + half_b, y_top),
-                Path.LineTo(cx + half_b, y_bot),
-                Path.LineTo(cx - half_b, y_bot),
-                Path.Close(),
-            ]
-        )
-    for elems, col in ((wick_up, up_c), (wick_dn, dn_c)):
-        if elems:
+        # ── MA overlays ─────────────────────────────────────────────────
+        if fast_vals:
+            shapes.extend(
+                _ma_polyline_shapes(fast_vals, _x, _y, c.get("blue", "#2dd4bf"))
+            )
+        if slow_vals:
+            shapes.extend(
+                _ma_polyline_shapes(slow_vals, _x, _y, c.get("orange", "#fb923c"))
+            )
+
+        # ── Latest close pill (hidden when panned into past history) ────
+        show_last_pill = e == total_n
+        last_o, _lh, _ll, last_c, _lv = rows[-1]
+        last_col = up_c if last_c >= last_o else dn_c
+        last_y = max(pad_t, min(pad_t + price_h - 14, _y(last_c) - 8))
+
+        # ── POC reference line ──────────────────────────────────────────
+        if poc_v is not None and lo <= poc_v <= hi:
+            py = _y(poc_v)
+            poc_c = c.get("yellow", "#facc15")
             shapes.append(
                 Path(
-                    elements=elems,
+                    elements=[
+                        Path.MoveTo(pad_l, py),
+                        Path.LineTo(pad_l + chart_w, py),
+                    ],
                     paint=ft.Paint(
-                        color=col, stroke_width=1.0, style=ft.PaintingStyle.STROKE
+                        color=ft.Colors.with_opacity(0.85, poc_c),
+                        stroke_width=1.1,
+                        style=ft.PaintingStyle.STROKE,
+                        stroke_dash_pattern=[4, 3],
                     ),
                 )
             )
-    for elems, col in ((body_up, up_c), (body_dn, dn_c)):
-        if elems:
-            shapes.append(
-                Path(
-                    elements=elems,
-                    paint=ft.Paint(color=col, style=ft.PaintingStyle.FILL),
+            poc_top = py - 7
+            if show_last_pill and abs(poc_top - last_y) < 16:
+                if last_y - 16 >= pad_t:
+                    poc_top = last_y - 16
+                else:
+                    poc_top = min(pad_t + price_h - 14, last_y + 18)
+            labels.append(
+                ft.Text(
+                    "POC",
+                    size=10,
+                    weight=ft.FontWeight.BOLD,
+                    color=poc_c,
+                    left=pad_l + chart_w + 4,
+                    top=poc_top,
                 )
             )
 
-    # ── MA overlays ─────────────────────────────────────────────────
-    if fast_vals:
-        shapes.extend(_ma_polyline_shapes(fast_vals, _x, _y, c.get("blue", "#2dd4bf")))
-    if slow_vals:
-        shapes.extend(
-            _ma_polyline_shapes(slow_vals, _x, _y, c.get("orange", "#fb923c"))
-        )
+        # ── Crossover markers (bull ▲ / bear ▼) ─────────────────────────
+        if all_cross_indices:
+            bull_elems: list[Path.PathElement] = []
+            bear_elems: list[Path.PathElement] = []
+            for raw_i, kind in all_cross_indices:
+                if not (s <= raw_i < e):
+                    continue
+                idx = raw_i - s
+                cx = _x(idx)
+                if kind == "bull":
+                    yt = _y(rows[idx][2]) + 4
+                    bull_elems.extend(
+                        [
+                            Path.MoveTo(cx, yt),
+                            Path.LineTo(cx - 4, yt + 6),
+                            Path.LineTo(cx + 4, yt + 6),
+                            Path.Close(),
+                        ]
+                    )
+                else:
+                    yb = _y(rows[idx][1]) - 4
+                    bear_elems.extend(
+                        [
+                            Path.MoveTo(cx, yb),
+                            Path.LineTo(cx - 4, yb - 6),
+                            Path.LineTo(cx + 4, yb - 6),
+                            Path.Close(),
+                        ]
+                    )
+            for elems, col in ((bull_elems, up_c), (bear_elems, dn_c)):
+                if elems:
+                    shapes.append(
+                        Path(
+                            elements=elems,
+                            paint=ft.Paint(color=col, style=ft.PaintingStyle.FILL),
+                        )
+                    )
 
-    # ── POC reference line ──────────────────────────────────────────
-    if poc_v is not None and lo <= poc_v <= hi:
-        py = _y(poc_v)
-        poc_c = c.get("yellow", "#facc15")
-        shapes.append(
-            Path(
-                elements=[Path.MoveTo(pad_l, py), Path.LineTo(pad_l + chart_w, py)],
-                paint=ft.Paint(
-                    color=ft.Colors.with_opacity(0.85, poc_c),
-                    stroke_width=1.1,
-                    style=ft.PaintingStyle.STROKE,
-                    stroke_dash_pattern=[4, 3],
-                ),
+        if show_last_pill:
+            labels.append(
+                ft.Container(
+                    content=ft.Text(
+                        f"{last_c:,.{price_decimals}f}",
+                        size=10,
+                        font_family=FONT_NUM,
+                        weight=ft.FontWeight.BOLD,
+                        color=c.get("on_accent", "#052e16")
+                        if last_c >= last_o
+                        else "#ffffff",
+                    ),
+                    bgcolor=last_col,
+                    border_radius=RADIUS_SM,
+                    padding=_padding_only(left=4, right=4, top=1, bottom=1),
+                    left=pad_l + chart_w + 3,
+                    top=last_y,
+                )
             )
-        )
-        labels.append(
-            ft.Text("POC", size=8, color=poc_c, left=pad_l + chart_w + 3, top=py - 6)
-        )
 
-    # ── X-axis date ticks (start / mid / end) ───────────────────────
-    def _fmt_date(raw: str) -> str:
-        s = raw.split(" ")[0].split("T")[0]
-        return s[2:] if len(s) == 10 and s[4] == "-" else s[:10]
-
-    for i, left_pos in (
-        (0, pad_l),
-        (n // 2, pad_l + chart_w / 2 - 18),
-        (n - 1, pad_l + chart_w - 40),
-    ):
-        labels.append(
-            ft.Text(
-                _fmt_date(idx_labels[i]),
-                size=8,
-                color=faint_c,
-                left=max(pad_l, left_pos),
-                top=height - 14,
+        # ── X-axis date ticks (start / mid / end) ───────────────────────
+        for i, left_pos in (
+            (0, pad_l),
+            (n // 2, pad_l + chart_w / 2 - 22),
+            (n - 1, pad_l + chart_w - 48),
+        ):
+            labels.append(
+                ft.Text(
+                    _fmt_date(idx_labels[i]),
+                    size=10,
+                    font_family=FONT_NUM,
+                    color=faint_c,
+                    left=max(pad_l, left_pos),
+                    top=height - 16,
+                )
             )
-        )
+        return shapes, labels
 
+    def _on_hover(e):
+        now = time.monotonic()
+        if now - hover_state["ts"] < 0.025:
+            return
+        pos = getattr(e, "local_position", None)
+        lx = getattr(pos, "x", None) if pos is not None else None
+        if lx is None:
+            return
+        rows = cur_view["rows"]
+        n = len(rows)
+        idx = crosshair_index(lx, pad_l, chart_w, n)
+        if idx is None or idx == hover_state["idx"]:
+            return
+        hover_state["ts"] = now
+        hover_state["idx"] = idx
+        o, h, lo_v, cl, vol = rows[idx]
+        d = _fmt_date(cur_view["idx_labels"][idx])
+        parts = [
+            f"{d}",
+            f"O:{o:,.{price_decimals}f}",
+            f"H:{h:,.{price_decimals}f}",
+            f"L:{lo_v:,.{price_decimals}f}",
+            f"C:{cl:,.{price_decimals}f}",
+        ]
+        if vol > 0:
+            parts.append(f"V:{vol / 1e6:.2f}M" if vol >= 1e6 else f"V:{vol:,.0f}")
+        fv = cur_view["fast_vals"][idx]
+        sv = cur_view["slow_vals"][idx]
+        if fv is not None:
+            parts.append(f"{fast_label}:{fv:,.{price_decimals}f}")
+        if sv is not None:
+            parts.append(f"{slow_label}:{sv:,.{price_decimals}f}")
+        hud_txt.value = " · ".join(parts)
+        cross_v.left = pad_l + (idx + 0.5) * cur_view["step"]
+        cross_v.visible = True
+        hud_pill.visible = True
+        try:
+            cross_v.update()
+            hud_pill.update()
+        except Exception:
+            pass
+
+    def _on_exit(_e):
+        hover_state["idx"] = -1
+        cross_v.visible = False
+        hud_pill.visible = False
+        try:
+            cross_v.update()
+            hud_pill.update()
+        except Exception:
+            pass
+
+    shapes, labels = _build_viewport()
     canvas = Canvas(width=width, height=height, shapes=shapes)
-    content = ft.Stack(controls=[canvas, *labels], width=width, height=height)
+    content = ft.Stack(width=width, height=height)
+
+    def _redraw():
+        hover_state["idx"] = -1
+        cross_v.visible = False
+        hud_pill.visible = False
+        new_shapes, new_labels = _build_viewport()
+        canvas.shapes = new_shapes
+        content.controls = [canvas, *new_labels, cross_v, hud_pill, hover_layer]
+        try:
+            content.update()
+        except Exception:
+            pass
+
+    def _apply_zoom(zoom_in: bool, anchor_ratio: float = 0.5):
+        ns, ne = zoom_viewport(
+            vp["start"], vp["end"], total_n, zoom_in=zoom_in, anchor_ratio=anchor_ratio
+        )
+        if ns != vp["start"] or ne != vp["end"]:
+            vp["start"], vp["end"] = ns, ne
+            _redraw()
+
+    def _reset_zoom(_e=None):
+        if vp["start"] != init_start or vp["end"] != total_n:
+            vp["start"], vp["end"] = init_start, total_n
+            _redraw()
+
+    def _on_scroll(e):
+        now = time.monotonic()
+        if now - vp["scroll_ts"] < 0.025:
+            return
+        delta = getattr(e, "scroll_delta", None)
+        dy = getattr(delta, "y", 0.0) if delta is not None else 0.0
+        if not dy:
+            return
+        pos = getattr(e, "local_position", None)
+        lx = getattr(pos, "x", None) if pos is not None else None
+        ratio = (
+            max(0.0, min(1.0, (lx - pad_l) / chart_w))
+            if lx is not None and chart_w > 0
+            else 0.5
+        )
+        vp["scroll_ts"] = now
+        _apply_zoom(dy < 0, ratio)
+
+    def _on_drag_start(_e):
+        vp["drag_acc"] = 0.0
+
+    def _on_drag_update(e):
+        ld = getattr(e, "local_delta", None)
+        dx = getattr(ld, "x", None) if ld is not None else None
+        if dx is None:
+            dx = getattr(e, "primary_delta", 0.0) or 0.0
+        step = cur_view["step"] or 1.0
+        vp["drag_acc"] += float(dx)
+        shift = int(round(-vp["drag_acc"] / step))
+        if shift == 0:
+            return
+        vp["drag_acc"] += shift * step
+        ns, ne = pan_viewport(vp["start"], vp["end"], total_n, shift)
+        if ns != vp["start"] or ne != vp["end"]:
+            vp["start"], vp["end"] = ns, ne
+            _redraw()
+
+    hover_layer = ft.GestureDetector(
+        content=ft.Container(width=width, height=height),
+        on_hover=_on_hover,
+        on_exit=_on_exit,
+        on_scroll=_on_scroll,
+        on_horizontal_drag_start=_on_drag_start,
+        on_horizontal_drag_update=_on_drag_update,
+        on_double_tap=_reset_zoom,
+    )
+    content.controls = [canvas, *labels, cross_v, hud_pill, hover_layer]
+
+    if controls_out is not None:
+        controls_out["zoom_in"] = lambda _e=None: _apply_zoom(True, 0.5)
+        controls_out["zoom_out"] = lambda _e=None: _apply_zoom(False, 0.5)
+        controls_out["reset"] = _reset_zoom
     return ft.Container(
         content=content,
-        bgcolor=c.get("card", "#152019"),
+        bgcolor=c.get("card", "#13161c"),
         border_radius=RADIUS_LG,
-        border=_border_all(1, c.get("border", "#1f3328")),
+        border=_border_all(1, c.get("border", "#222631")),
         padding=_padding_only(left=2, right=2, top=2, bottom=2),
-        shadow=depth(),
     )
 
 
@@ -671,90 +1006,45 @@ def build_candlestick_chart(
 def build_score_breakdown(
     row: dict, c: dict, width: int = 300, height: int = 200
 ) -> ft.Container:
-    """Horizontal bar chart showing the 10 score categories.
-
-    Each bar is proportionally sized to the category's max score.
-    """
-    bar_h = 14
-    gap = 4
-    pad_left = 72
-    pad_right = 40
-    bar_area_w = width - pad_left - pad_right
-
-    shapes: list = []
-    labels: list[ft.Text] = []
-
-    for i, (name, key, max_score, role, _css) in enumerate(SCORE_CATS):
+    """Clean rounded progress rows showing the 10 score categories."""
+    items: list[ft.Control] = []
+    track_bg = c.get("progress_bg", "#1f242e")
+    dim_c = c.get("text_dim", "#a1a1aa")
+    for name, key, max_score, role, _css in SCORE_CATS:
         score = row.get(key, 0) or 0
         color = c[role]
-        y = i * (bar_h + gap)
-        ratio = min(score / max_score, 1.0) if max_score > 0 else 0
-        bw = ratio * bar_area_w
-
-        # Background track
-        shapes.append(
-            Path(
-                elements=[
-                    Path.MoveTo(pad_left, y),
-                    Path.LineTo(pad_left + bar_area_w, y),
-                    Path.LineTo(pad_left + bar_area_w, y + bar_h),
-                    Path.LineTo(pad_left, y + bar_h),
-                ],
-                paint=ft.Paint(
-                    color=ft.Colors.with_opacity(0.1, color),
-                    style=ft.PaintingStyle.FILL,
-                ),
-            )
-        )
-
-        # Filled bar
-        if bw > 0:
-            shapes.append(
-                Path(
-                    elements=[
-                        Path.MoveTo(pad_left, y),
-                        Path.LineTo(pad_left + bw, y),
-                        Path.LineTo(pad_left + bw, y + bar_h),
-                        Path.LineTo(pad_left, y + bar_h),
-                    ],
-                    paint=ft.Paint(
-                        color=ft.Colors.with_opacity(0.7, color),
-                        style=ft.PaintingStyle.FILL,
+        ratio = min(max(score / max_score, 0.0), 1.0) if max_score > 0 else 0.0
+        items.append(
+            ft.Row(
+                [
+                    ft.Text(name, size=10, color=dim_c, width=68),
+                    ft.ProgressBar(
+                        value=ratio,
+                        height=6,
+                        color=color,
+                        bgcolor=track_bg,
+                        border_radius=3,
+                        expand=True,
                     ),
-                )
-            )
-
-        # Category label (left)
-        labels.append(
-            ft.Text(
-                name,
-                size=9,
-                color=c.get("text_dim", "#8ca89a"),
-                left=0,
-                top=y + 2,
-            )
-        )
-
-        # Score value (right of bar)
-        labels.append(
-            ft.Text(
-                f"{score:.0f}/{max_score}",
-                size=9,
-                weight=ft.FontWeight.BOLD,
-                color=color,
-                left=pad_left + bar_area_w + 6,
-                top=y + 2,
+                    ft.Text(
+                        f"{score:.0f}/{max_score}",
+                        size=10,
+                        font_family=FONT_NUM,
+                        weight=ft.FontWeight.W_600,
+                        color=color if score > 0 else dim_c,
+                        width=38,
+                        text_align=ft.TextAlign.RIGHT,
+                    ),
+                ],
+                spacing=8,
+                vertical_alignment=ft.CrossAxisAlignment.CENTER,
             )
         )
-
-    canvas = Canvas(width=width, height=height, shapes=shapes)
-    content = ft.Stack(controls=[canvas, *labels], width=width, height=height)
-
     return ft.Container(
-        content=content,
-        bgcolor=c.get("card", "#152019"),
+        content=ft.Column(items, spacing=7),
+        bgcolor=c.get("card", "#13161c"),
         border_radius=RADIUS_LG,
-        border=_border_all(1, c.get("border", "#1f3328")),
-        padding=_padding_only(left=4, right=4, top=4, bottom=4),
-        shadow=depth(),
+        border=_border_all(1, c.get("border", "#222631")),
+        padding=_padding_only(left=12, right=12, top=10, bottom=10),
+        width=width,
     )

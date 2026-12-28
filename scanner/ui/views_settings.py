@@ -380,10 +380,47 @@ class SettingsViewMixin:
             ],
             vertical_alignment=ft.CrossAxisAlignment.CENTER,
         )
+        storage_cards = [
+            card
+            for card in (
+                self._cache_card(
+                    "Dead symbols", self.cache_status_lbl, self.cache_clear_btn
+                )
+                if hasattr(self, "cache_status_lbl")
+                else None,
+                self._cache_card(
+                    "Enrichment",
+                    self.enrich_cache_status_lbl,
+                    self.enrich_cache_clear_btn,
+                )
+                if hasattr(self, "enrich_cache_status_lbl")
+                else None,
+                self._cache_card(
+                    "Price data",
+                    self.price_cache_status_lbl,
+                    self.price_cache_prune_btn,
+                )
+                if hasattr(self, "price_cache_status_lbl")
+                else None,
+            )
+            if card is not None
+        ]
+        storage_row = (
+            ft.Container(
+                content=ft.Row(
+                    [ft.Container(card, expand=True) for card in storage_cards],
+                    spacing=10,
+                ),
+                padding=_padding_only(left=8, right=8, top=8),
+            )
+            if storage_cards
+            else None
+        )
         return ft.Column(
             controls=[
                 header,
                 body,
+                *([storage_row] if storage_row is not None else []),
                 ft.Container(
                     content=audit_row, padding=_padding_only(left=8, right=8, top=10)
                 ),

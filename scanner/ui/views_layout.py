@@ -22,7 +22,6 @@ from ..shared.universes import UNIVERSES
 from .ui_kit import (
     ANIM_FAST,
     ANIM_NORMAL,
-    FS_HERO,
     FS_LG,
     FS_XL,
     OPTIONAL_COLS,
@@ -37,7 +36,6 @@ from .ui_kit import (
     _glass_bg,
     _glass_border,
     _margin_only,
-    _neon_glow,
     _padding_only,
     depth,
     glow,
@@ -53,35 +51,25 @@ logger = logging.getLogger(__name__)
 
 # Fixed pane widths — single source of truth for the main-row geometry
 # (must match _build_rail / _build_sidebar / _build_right_panel).
-RAIL_W = 64
-SIDE_W = 248
-RIGHT_W = 300
+RAIL_W = 48
+SIDE_W = 228
+RIGHT_W = 260
 # Hero geometry: market box width and its left margin.
 MARKET_BOX_W = 190
 
 
 class LayoutViewMixin:
     def _build_rail(self) -> ft.Container:
-        # Every rail item is a 52px unit: [4px pill slot, 4px gap, 44px icon],
-        # centered as one block — so all icons share a single vertical axis.
         c = self.theme_colors
 
-        def rail_icon(kind, accent, on_click):
-            if kind == "home":
-                icon = ft.Icons.HOME
-            elif kind == "gear":
-                icon = ft.Icons.SETTINGS
-            elif kind == "play":
-                icon = ft.Icons.PLAY_ARROW
-            else:
-                icon = ft.Icons.CIRCLE
+        def rail_icon(icon_data, accent, tip, on_click):
             return ft.Container(
-                content=ft.Icon(icon, color=accent, size=22),
-                width=44,
-                height=44,
-                border_radius=22,
-                bgcolor=c["card"],
+                content=ft.Icon(icon_data, color=accent, size=20),
+                width=36,
+                height=36,
+                border_radius=RADIUS_SM,
                 alignment=Alignment.CENTER,
+                tooltip=tip,
                 on_click=lambda e: on_click(),
                 ink=True,
             )
@@ -89,29 +77,28 @@ class LayoutViewMixin:
         def rail_unit(icon, slot):
             return ft.Row(
                 controls=[slot, icon],
-                spacing=4,
+                spacing=3,
                 alignment=ft.MainAxisAlignment.CENTER,
                 vertical_alignment=ft.CrossAxisAlignment.CENTER,
             )
 
         def pill_slot():
             return ft.Container(
-                width=4,
-                height=26,
-                border_radius=2,
-                bgcolor=c["neon"],
-                shadow=_neon_glow(c["neon"], blur=8),
+                width=2,
+                height=20,
+                border_radius=1,
+                bgcolor=c["green"],
                 opacity=1.0,
                 animate_opacity=ANIM_NORMAL,
             )
 
         def empty_slot():
             return ft.Container(
-                width=4,
+                width=2,
+                height=20,
                 opacity=0.0,
                 animate_opacity=ANIM_NORMAL,
-                bgcolor=c["neon"],
-                shadow=_neon_glow(c["neon"], blur=8),
+                bgcolor=c["green"],
             )
 
         self._rail_pills = {}
@@ -121,30 +108,53 @@ class LayoutViewMixin:
         self._rail_pills["settings"] = settings_pill
 
         logo = ft.Container(
-            content=ft.Text("ABHI", color="white", size=11, weight=ft.FontWeight.BOLD),
-            width=44,
-            height=44,
-            border_radius=22,
-            gradient=grad_v(["#34d399", "#059669"]),
+            content=ft.Text(
+                "ABHI",
+                color=c["green"],
+                size=10,
+                weight=ft.FontWeight.BOLD,
+            ),
+            width=36,
+            height=36,
+            border_radius=RADIUS_SM,
+            bgcolor=c["card"],
+            border=_border_all(1, c["border_light"]),
             alignment=Alignment.CENTER,
-            shadow=_deep_shadow(),
+            tooltip="HMAxEMA Scanner",
         )
 
         rail_items = ft.Column(
             controls=[
                 rail_unit(
-                    rail_icon("home", c["neon"], lambda: self._show_view("dashboard")),
+                    rail_icon(
+                        ft.Icons.DASHBOARD_ROUNDED,
+                        c["text"],
+                        "Scanner (Ctrl+1)",
+                        lambda: self._show_view("dashboard"),
+                    ),
                     home_pill,
                 ),
                 rail_unit(
-                    rail_icon("gear", c["purple"], self._show_settings), settings_pill
+                    rail_icon(
+                        ft.Icons.TUNE_ROUNDED,
+                        c["text_dim"],
+                        "Settings (Ctrl+2)",
+                        self._show_settings,
+                    ),
+                    settings_pill,
                 ),
-                ft.Container(height=10),
+                ft.Container(height=6),
                 rail_unit(
-                    rail_icon("play", c["green"], self._on_action_click), empty_slot()
+                    rail_icon(
+                        ft.Icons.PLAY_ARROW_ROUNDED,
+                        c["green"],
+                        "Run / Stop scan (Ctrl+R)",
+                        self._on_action_click,
+                    ),
+                    empty_slot(),
                 ),
             ],
-            spacing=10,
+            spacing=8,
             horizontal_alignment=ft.CrossAxisAlignment.CENTER,
         )
 
@@ -152,7 +162,7 @@ class LayoutViewMixin:
             content=ft.Column(
                 controls=[
                     rail_unit(logo, empty_slot()),
-                    ft.Container(height=18),
+                    ft.Container(height=16),
                     rail_items,
                     ft.Container(expand=True),
                     ft.Container(height=12),
@@ -162,7 +172,8 @@ class LayoutViewMixin:
             ),
             width=RAIL_W,
             bgcolor=c["rail_bg"],
-            padding=_padding_only(top=14),
+            border=ft.Border(right=ft.BorderSide(1, c["border"])),
+            padding=_padding_only(top=12),
         )
 
     def _styled_dropdown(self, options, value, on_select=None) -> ft.Dropdown:
@@ -173,12 +184,11 @@ class LayoutViewMixin:
             options,
             value,
             self.theme_colors,
-            width=SIDE_W - 32,
+            width=SIDE_W - 28,
             on_select=on_select,
         )
-        dd.height = 46
-        dd.content_padding = _padding_only(left=12, right=8, top=8, bottom=8)
-        dd.menu_height = 260
+        dd.height = 44
+        dd.menu_height = 280
         return dd
 
     def _cache_card(self, title, status_lbl, clear_btn) -> ft.Container:
@@ -216,28 +226,12 @@ class LayoutViewMixin:
 
         def section(t):
             return ft.Container(
-                content=ft.Row(
-                    [
-                        micro_label(t, c["text_dim"]),
-                        ft.Container(expand=True),
-                        ft.Container(
-                            width=36,
-                            height=1,
-                            gradient=grad_v(
-                                [c["border_light"], c["border"]],
-                                begin=(0.0, 0.0),
-                                end=(1.0, 0.0),
-                            ),
-                        ),
-                    ],
-                    vertical_alignment=ft.CrossAxisAlignment.CENTER,
-                    spacing=8,
-                ),
-                padding=_padding_only(left=16, top=14, right=16, bottom=4),
+                content=micro_label(t, c["text_faint"]),
+                padding=_padding_only(left=14, top=12, right=14, bottom=4),
             )
 
         def field(ctrl):
-            return ft.Container(ctrl, padding=_padding_only(left=16, right=16))
+            return ft.Container(ctrl, padding=_padding_only(left=14, right=14))
 
         # Watchlist file picker (Flet 1.0 client action — no server round-trip
         # to open the dialog). Services register on page.services, NOT
@@ -258,11 +252,12 @@ class LayoutViewMixin:
         )
         self.market_toggle = ft.SegmentedButton(
             segments=[
-                ft.Segment(value="IN", label=ft.Text("India")),
-                ft.Segment(value="US", label=ft.Text("US")),
+                ft.Segment(value="IN", label=ft.Text("India", size=12)),
+                ft.Segment(value="US", label=ft.Text("US", size=12)),
             ],
             selected=[get_market()],
             allow_empty_selection=False,
+            show_selected_icon=False,
             on_change=self._on_market_change,
         )
         self.universe_dd = self._styled_dropdown(
@@ -313,7 +308,7 @@ class LayoutViewMixin:
             on_change=self._on_threshold_change,
         )
         self.threshold_label = ft.Text(
-            "50+", size=13, weight=ft.FontWeight.BOLD, color=c["pink"]
+            "50+", size=13, weight=ft.FontWeight.BOLD, color=c["green"]
         )
         threshold_chip = ft.Container(
             content=self.threshold_label,
@@ -324,42 +319,18 @@ class LayoutViewMixin:
         )
 
         self.action_btn_label = ft.Text(
-            "▶  RUN SCAN", size=14, weight=ft.FontWeight.BOLD
+            "▶  Run Scan", size=13, weight=ft.FontWeight.W_600
         )
         self.action_btn = ft.Button(
             content=self.action_btn_label,
             expand=True,
-            height=48,
+            height=40,
             bgcolor=c["green"],
             color=c["on_accent"],
-            style=ft.ButtonStyle(shape=ft.RoundedRectangleBorder(radius=RADIUS_LG)),
-            animate_scale=ANIM_FAST,
+            style=ft.ButtonStyle(shape=ft.RoundedRectangleBorder(radius=RADIUS_SM)),
             on_click=self._on_action_click,
         )
-
-        def _run_hover(e):
-            # Decorative only — skip entirely under reduce_motion.
-            if self._motion_reduced():
-                return
-            try:
-                hover = e.data == "true"
-                self.action_btn.scale = 1.03 if hover else 1.0
-                self._run_glow_box.shadow = glow(
-                    c["glow_emerald"],
-                    blur=30 if hover else 16,
-                    spread=0 if hover else -2,
-                )
-                self._run_glow_box.update()
-            except Exception:
-                logger.info("Run button hover failed", exc_info=True)
-
-        self.action_btn.on_hover = _run_hover
-        self._run_glow_box = ft.Container(
-            content=self.action_btn,
-            border_radius=RADIUS_LG,
-            shadow=glow(c["glow_emerald"], blur=16, spread=-2),
-            animate_scale=ANIM_FAST,
-        )
+        self._run_glow_box = ft.Container(content=self.action_btn)
         self.progress_bar = ft.ProgressBar(
             height=6,
             color=c["progress_fg"],
@@ -421,16 +392,16 @@ class LayoutViewMixin:
                     content=ft.Column(
                         [
                             ft.Text(
-                                "Scanner",
-                                size=20,
-                                weight=ft.FontWeight.BOLD,
+                                "Filters",
+                                size=15,
+                                weight=ft.FontWeight.W_600,
                                 color=c["text"],
                             ),
                             self.brand_market_label,
                         ],
-                        spacing=2,
+                        spacing=1,
                     ),
-                    padding=_padding_only(left=16, top=16, bottom=6),
+                    padding=_padding_only(left=14, top=14, bottom=6),
                 ),
                 ft.Divider(height=1, color=c["border"]),
                 section("Market"),
@@ -449,7 +420,7 @@ class LayoutViewMixin:
                 field(self.trend_filter_dd),
                 section("Rating Filter"),
                 field(self.rating_filter_dd),
-                section("Min Score Threshold"),
+                section("Min Score"),
                 ft.Container(
                     content=ft.Row(
                         [
@@ -458,7 +429,7 @@ class LayoutViewMixin:
                         ],
                         vertical_alignment=ft.CrossAxisAlignment.CENTER,
                     ),
-                    padding=_padding_only(left=10, right=16),
+                    padding=_padding_only(left=8, right=14),
                 ),
                 ft.Container(expand=True),
             ],
@@ -467,36 +438,29 @@ class LayoutViewMixin:
             expand=True,
         )
 
+        # Cache controls live inside Settings › Storage & Cache (keeps the
+        # filter rail uncluttered while preserving every control attribute).
         bottom = ft.Column(
             controls=[
                 self._run_glow_box,
                 self.progress_bar,
                 self.progress_label,
-                self._cache_card(
-                    "Dead symbols", self.cache_status_lbl, self.cache_clear_btn
-                ),
-                self._cache_card(
-                    "Enrichment",
-                    self.enrich_cache_status_lbl,
-                    self.enrich_cache_clear_btn,
-                ),
-                self._cache_card(
-                    "Price data",
-                    self.price_cache_status_lbl,
-                    self.price_cache_prune_btn,
-                ),
             ],
-            spacing=8,
+            spacing=6,
         )
 
         return ft.Container(
             content=ft.Column(
-                controls=[controls, ft.Container(content=bottom, padding=14)],
+                controls=[
+                    controls,
+                    ft.Divider(height=1, color=c["border"]),
+                    ft.Container(content=bottom, padding=12),
+                ],
                 spacing=0,
                 expand=True,
             ),
             width=SIDE_W,
-            gradient=grad_v(["#0c1310", "#090f0c"]),
+            bgcolor=c["panel_bg"],
             border=ft.Border(right=ft.BorderSide(1, c["border"])),
         )
 
@@ -651,6 +615,13 @@ class LayoutViewMixin:
             disabled=True,
         )
 
+        self.picks_toggle_btn = ft.IconButton(
+            icon=ft.Icons.LEADERBOARD_ROUNDED,
+            icon_color=c["text_dim"],
+            icon_size=18,
+            tooltip="Toggle Top Picks drawer",
+            on_click=lambda e: self._toggle_right_panel(),
+        )
         self.topbar = ft.Container(
             content=ft.Row(
                 controls=[
@@ -658,6 +629,7 @@ class LayoutViewMixin:
                     ft.Container(width=12),
                     self.search_box,
                     ft.Container(expand=True),
+                    self.picks_toggle_btn,
                     self.html_btn,
                     self.csv_btn,
                     self.clear_btn,
@@ -665,36 +637,33 @@ class LayoutViewMixin:
                 alignment=ft.MainAxisAlignment.START,
                 vertical_alignment=ft.CrossAxisAlignment.CENTER,
             ),
-            height=56,
-            blur=ft.Blur(12, 12),
-            bgcolor=ft.Colors.with_opacity(0.82, c["panel_bg"]),
-            border=ft.Border(bottom=ft.BorderSide(1, c["border_light"])),
-            padding=_padding_only(left=16, right=14),
+            height=48,
+            bgcolor=c["panel_bg"],
+            border=ft.Border(bottom=ft.BorderSide(1, c["border"])),
+            padding=_padding_only(left=14, right=10),
         )
 
         self.hero_text = ft.Text(
-            "Find Your Next Swing Trade",
-            size=FS_HERO,
-            weight=ft.FontWeight.BOLD,
+            "HMAxEMA Scanner",
+            size=FS_LG,
+            weight=ft.FontWeight.W_600,
             color=c["hero_title"],
-            style=ft.TextStyle(letter_spacing=0.3),
         )
         self.hero_sub = ft.Text(
-            "Set your universe on the left, then RUN SCAN — HMA×EMA crossover • 10-factor score • news sentiment",
+            "Pick a universe and run scan",
             size=11,
             color=c["hero_sub"],
         )
-        # Live market readout (NIFTY level / day change) — hidden until data
-        # arrives from the provider chain (see _render_market/_warm_market).
+        # Live market readout (NIFTY / S&P level) — hidden until data arrives.
         self.market_label = ft.Text(
             profile().hero_label,
             size=9,
             weight=ft.FontWeight.BOLD,
-            color=ft.Colors.with_opacity(0.65, c["hero_sub"]),
+            color=c["text_faint"],
         )
         self.market_value = ft.Text(
             "—",
-            size=23,
+            size=16,
             weight=ft.FontWeight.BOLD,
             color=c["hero_title"],
             selectable=True,
@@ -707,22 +676,18 @@ class LayoutViewMixin:
                 horizontal_alignment=ft.CrossAxisAlignment.END,
             ),
             width=MARKET_BOX_W,
-            border_radius=RADIUS_LG,
-            border=_border_all(1, c["border_light"]),
-            blur=ft.Blur(10, 10),
-            bgcolor=ft.Colors.with_opacity(0.78, c["card2"]),
-            shadow=_card_shadow(),
-            padding=_padding_only(left=16, right=16, top=8, bottom=8),
+            border_radius=RADIUS_SM,
+            border=_border_all(1, c["border"]),
+            bgcolor=c["card"],
+            padding=_padding_only(left=12, right=12, top=6, bottom=6),
             visible=False,
         )
-        # Loading placeholder in the same slot — shown until the first market
-        # snapshot lands (or the fetch fails, see _dismiss_market_loading).
         self.market_loading = ft.Container(
             content=ft.ProgressRing(
-                width=16, height=16, stroke_width=2, color=c["hero_sub"]
+                width=14, height=14, stroke_width=2, color=c["text_faint"]
             ),
             width=MARKET_BOX_W,
-            height=56,
+            height=40,
             alignment=Alignment.CENTER,
             tooltip="Fetching live market data…",
         )
@@ -730,63 +695,37 @@ class LayoutViewMixin:
             controls=[self.market_box, self.market_loading],
             width=MARKET_BOX_W,
         )
-        # Secondary index readouts (BANK NIFTY / SENSEX / NIFTY IT) — a slim
-        # ticker strip at the bottom of the hero; hidden until data arrives.
         self.market_strip = ft.Row(spacing=6, scroll=ft.ScrollMode.AUTO, visible=False)
         self.hero_text_col = ft.Column(
-            controls=[self.hero_text, ft.Container(height=16), self.hero_sub],
-            spacing=0,
+            controls=[self.hero_text, self.hero_sub],
+            spacing=2,
         )
-        # The hero Row keeps the gradient pill (text + strip) and the
-        # market_slot as siblings — the NIFTY box sits outside the gradient,
-        # on the page background. Slot width is fixed so layout geometry is
-        # stable even when the box is hidden — no expand/flex needed.
+        # Compact flat obsidian market strip (keeps market_slot outside pill).
         self.hero = ft.Container(
             content=ft.Row(
                 controls=[
                     ft.Container(
-                        content=ft.Stack(
+                        content=ft.Row(
                             controls=[
-                                # Positioned wash: fills whatever size the
-                                # non-positioned content column defines.
-                                ft.Container(
-                                    left=0,
-                                    top=0,
-                                    right=0,
-                                    bottom=0,
-                                    gradient=ft.LinearGradient(
-                                        begin=Alignment.CENTER_LEFT,
-                                        end=Alignment.CENTER_RIGHT,
-                                        colors=c["hero_sweep"],
-                                    ),
-                                ),
-                                ft.Column(
-                                    controls=[
-                                        self.hero_text_col,
-                                        ft.Container(height=10),
-                                        self.market_strip,
-                                    ],
-                                    spacing=0,
-                                ),
+                                self.hero_text_col,
+                                ft.Container(expand=True),
+                                self.market_strip,
                             ],
+                            vertical_alignment=ft.CrossAxisAlignment.CENTER,
+                            spacing=12,
                         ),
-                        gradient=ft.LinearGradient(
-                            begin=Alignment.CENTER_LEFT,
-                            end=Alignment.CENTER_RIGHT,
-                            colors=c["hero_grad"],
-                        ),
-                        border_radius=RADIUS_XL,
-                        clip_behavior=ft.ClipBehavior.ANTI_ALIAS,
-                        shadow=depth(),
-                        padding=_padding_only(left=28, right=20, top=18, bottom=14),
+                        bgcolor=c["card"],
+                        border=_border_all(1, c["border"]),
+                        border_radius=RADIUS_MD,
+                        padding=_padding_only(left=14, right=12, top=8, bottom=8),
                         expand=True,
                     ),
-                    ft.Container(width=16),
+                    ft.Container(width=10),
                     self.market_slot,
                 ],
                 vertical_alignment=ft.CrossAxisAlignment.CENTER,
             ),
-            margin=_margin_only(bottom=10),
+            margin=_margin_only(bottom=8),
         )
 
         self.summary_cards = {}
@@ -816,11 +755,10 @@ class LayoutViewMixin:
                 vertical_alignment=ft.CrossAxisAlignment.CENTER,
                 spacing=8,
             ),
-            gradient=grad_v(c["grad_surface"]),
-            border=_glass_border(),
-            border_radius=RADIUS_LG,
-            shadow=depth(),
-            padding=_padding_only(left=16, right=16, top=8, bottom=8),
+            bgcolor=c["card"],
+            border=_border_all(1, c["border"]),
+            border_radius=RADIUS_MD,
+            padding=_padding_only(left=14, right=14, top=6, bottom=6),
         )
 
         self.result_count_label = ft.Text("no scan yet", size=11, color=c["text_dim"])
@@ -905,35 +843,44 @@ class LayoutViewMixin:
             ),
         )
         self.section_header = ft.Container(
-            content=ft.Row(
+            content=ft.Column(
                 controls=[
-                    ft.Text(
-                        "Scan Results",
-                        size=FS_XL,
-                        weight=ft.FontWeight.BOLD,
-                        color=c["text"],
+                    ft.Row(
+                        controls=[
+                            ft.Text(
+                                "Scan Results",
+                                size=FS_XL,
+                                weight=ft.FontWeight.BOLD,
+                                color=c["text"],
+                            ),
+                            ft.Container(width=8),
+                            self.scan_inline_label,
+                            ft.Container(expand=True),
+                            self.result_count_label,
+                            ft.Container(width=8),
+                            self.density_menu,
+                            ft.Container(width=6),
+                            self.columns_menu,
+                            ft.Container(width=6),
+                            self.open_watchlist_btn,
+                        ],
+                        vertical_alignment=ft.CrossAxisAlignment.CENTER,
                     ),
-                    ft.Container(width=10),
-                    self.inst_filter_cb,
-                    ft.Container(width=10),
-                    self.price_filter_cb,
-                    ft.Container(width=10),
-                    self.fund_filter_cb,
-                    ft.Container(width=10),
-                    self.filter_chips_row,
-                    ft.Container(width=14),
-                    self.density_menu,
-                    ft.Container(width=8),
-                    self.columns_menu,
-                    ft.Container(width=8),
-                    self.open_watchlist_btn,
-                    ft.Container(expand=True),
-                    self.scan_inline_label,
-                    ft.Container(width=10),
-                    self.result_count_label,
+                    ft.Row(
+                        controls=[
+                            self.inst_filter_cb,
+                            self.price_filter_cb,
+                            self.fund_filter_cb,
+                            self.filter_chips_row,
+                        ],
+                        spacing=10,
+                        wrap=True,
+                        vertical_alignment=ft.CrossAxisAlignment.CENTER,
+                    ),
                 ],
+                spacing=4,
             ),
-            padding=_padding_only(left=8, right=8, top=10, bottom=6),
+            padding=_padding_only(left=8, right=8, top=8, bottom=4),
         )
 
         self.table_column = ft.Column(spacing=0, expand=True, scroll=ft.ScrollMode.AUTO)
@@ -954,8 +901,7 @@ class LayoutViewMixin:
             self.page_size_options,
             "100",
             c,
-            width=110,
-            height=40,
+            width=96,
             on_select=self._on_page_size_change,
         )
         self.load_all_btn = ft.TextButton(
@@ -992,25 +938,51 @@ class LayoutViewMixin:
         self.empty_label = ft.Container(
             content=ft.Column(
                 controls=[
-                    ft.Icon(ft.Icons.SEARCH_OFF, size=48, color=c["text_faint"]),
+                    ft.Icon(ft.Icons.SEARCH_OFF, size=44, color=c["text_faint"]),
                     ft.Text(
                         "No results yet",
                         size=15,
                         weight=ft.FontWeight.BOLD,
                         color=c["text"],
                     ),
-                    ft.Text("or press Ctrl+R", size=11, color=c["text_dim"]),
-                    ft.Button(
-                        content=ft.Text("RUN SCAN", size=12, weight=ft.FontWeight.BOLD),
-                        on_click=lambda e: self._on_action_click(e),
-                        style=ft.ButtonStyle(bgcolor=c["green"], color=c["main_bg"]),
+                    ft.Text(
+                        "Pick a starter action or press Ctrl+R",
+                        size=11,
+                        color=c["text_dim"],
+                    ),
+                    ft.Row(
+                        [
+                            ft.Button(
+                                content=ft.Text(
+                                    "RUN SCAN", size=12, weight=ft.FontWeight.BOLD
+                                ),
+                                on_click=lambda e: self._on_action_click(e),
+                                style=ft.ButtonStyle(
+                                    bgcolor=c["green"], color=c["on_accent"]
+                                ),
+                            ),
+                            ft.TextButton(
+                                content=ft.Text(
+                                    "Import Watchlist", size=11, color=c["cyan"]
+                                ),
+                                on_click=lambda _: self._open_watchlist_picker(),
+                            ),
+                            ft.TextButton(
+                                content=ft.Text(
+                                    "Open History", size=11, color=c["text_dim"]
+                                ),
+                                on_click=lambda _: self._open_scan_history(),
+                            ),
+                        ],
+                        spacing=8,
+                        alignment=ft.MainAxisAlignment.CENTER,
                     ),
                 ],
                 horizontal_alignment=ft.CrossAxisAlignment.CENTER,
                 spacing=8,
             ),
             alignment=Alignment.CENTER,
-            padding=48,
+            padding=40,
         )
         self.table_column.controls.append(self.empty_label)
 
@@ -1030,23 +1002,77 @@ class LayoutViewMixin:
             spacing=0,
         )
 
+        def _toggle_log_drawer(_e=None):
+            drawer = getattr(self, "_log_drawer", None)
+            if drawer is not None:
+                drawer.visible = not drawer.visible
+                try:
+                    self.page.update()
+                except Exception:
+                    pass
+
+        self._log_drawer = ft.Container(
+            content=self.log_view,
+            height=132,
+            padding=_padding_only(left=10, right=10, top=6, bottom=6),
+            bgcolor=c["rail_bg"],
+            border=ft.Border(top=ft.BorderSide(1, c["border"])),
+            visible=False,
+        )
+        self.status_bar = ft.Container(
+            content=ft.Row(
+                [
+                    ft.Container(
+                        width=6, height=6, border_radius=3, bgcolor=c["green"]
+                    ),
+                    self.status_label,
+                    ft.Container(expand=True),
+                    ft.TextButton(
+                        content=ft.Row(
+                            [
+                                ft.Icon(
+                                    ft.Icons.TERMINAL_ROUNDED,
+                                    size=13,
+                                    color=c["text_dim"],
+                                ),
+                                ft.Text("Activity Log", size=10, color=c["text_dim"]),
+                            ],
+                            spacing=4,
+                        ),
+                        on_click=_toggle_log_drawer,
+                        style=ft.ButtonStyle(
+                            padding=_padding_only(left=6, right=6, top=0, bottom=0)
+                        ),
+                    ),
+                ],
+                spacing=8,
+                vertical_alignment=ft.CrossAxisAlignment.CENTER,
+            ),
+            height=28,
+            bgcolor=c["rail_bg"],
+            border=ft.Border(top=ft.BorderSide(1, c["border"])),
+            padding=_padding_only(left=12, right=8),
+        )
+
         self.dashboard_content = ft.Column(
             controls=[
                 self.topbar,
                 ft.Container(
                     content=self.main_scroll,
-                    padding=_padding_only(left=6, right=6, top=6),
+                    padding=_padding_only(left=10, right=10, top=8),
                 ),
                 ft.Container(
                     content=self.results_head,
-                    padding=_padding_only(left=6, right=6),
+                    padding=_padding_only(left=10, right=10),
                 ),
                 ft.Container(
                     content=self.table_column,
                     expand=True,
-                    padding=_padding_only(left=6, right=6),
+                    padding=_padding_only(left=10, right=10),
                 ),
                 self.pagination_bar,
+                self._log_drawer,
+                self.status_bar,
             ],
             spacing=0,
             expand=True,
@@ -1058,6 +1084,52 @@ class LayoutViewMixin:
         # expand only works under Column/Row/View/Page, and StackFit.EXPAND
         # alone left the dashboard Column collapsed to topbar height.
         # ponytail: overlay not routes — split panes only if both must show.
+        self.bulk_bar_label = ft.Text(
+            "0 selected", size=11, weight=ft.FontWeight.BOLD, color=c["text"]
+        )
+        self.bulk_bar = ft.Container(
+            content=ft.Row(
+                [
+                    self.bulk_bar_label,
+                    ft.Container(width=1, height=16, bgcolor=c["border"]),
+                    ft.TextButton(
+                        content=ft.Row(
+                            [
+                                ft.Icon(
+                                    ft.Icons.CANDLESTICK_CHART_ROUNDED,
+                                    size=14,
+                                    color=c["cyan"],
+                                ),
+                                ft.Text("Open in OpenBar", size=11, color=c["cyan"]),
+                            ],
+                            spacing=4,
+                        ),
+                        on_click=self._open_watchlist_in_openbar,
+                    ),
+                    ft.TextButton(
+                        content=ft.Text("Clear", size=11, color=c["text_dim"]),
+                        on_click=lambda _: self._clear_watchlist_selection(),
+                    ),
+                ],
+                spacing=6,
+                tight=True,
+                vertical_alignment=ft.CrossAxisAlignment.CENTER,
+            ),
+            bgcolor=c["card2"],
+            border=_border_all(1, c["border_light"]),
+            border_radius=RADIUS_XL,
+            shadow=_deep_shadow(),
+            padding=_padding_only(left=14, right=10, top=4, bottom=4),
+            visible=False,
+        )
+        self.bulk_bar_row = ft.Row(
+            [self.bulk_bar],
+            alignment=ft.MainAxisAlignment.CENTER,
+            bottom=36,
+            left=0,
+            right=0,
+            visible=False,
+        )
         self.dashboard_view = ft.Container(
             content=self.dashboard_content,
             left=0,
@@ -1095,6 +1167,7 @@ class LayoutViewMixin:
                     ),
                 ),
                 self.dashboard_view,
+                self.bulk_bar_row,
                 self.settings_view,
             ],
             expand=True,
@@ -1126,7 +1199,8 @@ class LayoutViewMixin:
                 color=color,
                 animate_opacity=ANIM_FAST,
             )
-            self.summary_cards[key] = val_labelpill = ft.Container(
+            self.summary_cards[key] = val_label
+            pill = ft.Container(
                 content=ft.Row(
                     [
                         ft.Container(
@@ -1143,19 +1217,14 @@ class LayoutViewMixin:
                     spacing=6,
                     vertical_alignment=ft.CrossAxisAlignment.CENTER,
                 ),
-                bgcolor=_glass_bg(),
-                border=_glass_border(),
+                bgcolor=c["card"],
+                border=_border_all(1, c["border"]),
                 border_radius=RADIUS_SM,
-                padding=_padding_only(left=10, right=10, top=5, bottom=5),
-                shadow=_card_shadow(),
+                padding=_padding_only(left=9, right=9, top=4, bottom=4),
             )
-            val_labelpill.on_hover = lambda e, p=val_labelpill: self._on_card_hover(
-                e, p
-            )
-            pills.append(val_labelpill)
-        return ft.Row(
-            pills, spacing=16, vertical_alignment=ft.CrossAxisAlignment.CENTER
-        )
+            pill.on_hover = lambda e, p=pill: self._on_card_hover(e, p)
+            pills.append(pill)
+        return ft.Row(pills, spacing=6, vertical_alignment=ft.CrossAxisAlignment.CENTER)
 
     def _on_card_hover(self, e, card):
         """Scale up + intensify shadow on hover for summary/top-pick cards."""
@@ -1177,31 +1246,11 @@ class LayoutViewMixin:
     def _build_right_panel(self) -> ft.Container:
         c = self.theme_colors
 
-        avatar = ft.Container(
-            content=ft.Container(
-                content=ft.Text(
-                    "ABHI", size=13, weight=ft.FontWeight.BOLD, color=c["avatar_text"]
-                ),
-                width=50,
-                height=50,
-                border_radius=25,
-                bgcolor=c["avatar_bg"],
-                alignment=Alignment.CENTER,
-            ),
-            width=54,
-            height=54,
-            border_radius=27,
-            gradient=grad_v(["#34d399", "#0d9488"]),
-            alignment=Alignment.CENTER,
-            padding=2,
-            shadow=_neon_glow(c["avatar_border"], blur=14),
-        )
-
         self.status_label = ft.Text("Status: Ready", size=10, color=c["text_dim"])
         self.handle_label = ft.Text(
             f"@{'us' if is_us() else 'indian'}_markets",
             size=10,
-            color=c["text_dim"],
+            color=c["text_faint"],
         )
 
         self.topicks_column = ft.Column(spacing=0)
@@ -1213,19 +1262,30 @@ class LayoutViewMixin:
             auto_scroll=True,
             expand=True,
         )
-        self.log_view = ft.Container(
-            content=self.log_column,
-            expand=True,
-            gradient=grad_v(["#0d1512", "#0a100d"]),
-            border=_border_all(1, c["border"]),
-            border_radius=RADIUS_LG,
-            padding=10,
-            shadow=depth(),
-        )
         self.log_clear_btn = ft.TextButton(
             content=ft.Text("Clear", size=10),
             on_click=lambda e: self._clear_log(),
             style=ft.ButtonStyle(color=c["text_dim"]),
+        )
+        self.log_view = ft.Container(
+            content=ft.Column(
+                [
+                    ft.Row(
+                        [
+                            micro_label("Recent Activity", c["text_faint"]),
+                            ft.Container(expand=True),
+                            self.log_clear_btn,
+                        ],
+                        vertical_alignment=ft.CrossAxisAlignment.CENTER,
+                    ),
+                    self.log_column,
+                ],
+                spacing=2,
+                expand=True,
+            ),
+            expand=True,
+            bgcolor=c["rail_bg"],
+            padding=_padding_only(left=6, right=6, top=2, bottom=2),
         )
 
         panel_content = ft.Column(
@@ -1233,57 +1293,24 @@ class LayoutViewMixin:
                 ft.Container(
                     content=ft.Row(
                         [
-                            avatar,
-                            ft.Column(
-                                [
-                                    ft.Text(
-                                        "HMAxEMA Scanner",
-                                        size=14,
-                                        weight=ft.FontWeight.BOLD,
-                                        color=c["text"],
-                                    ),
-                                    self.handle_label,
-                                ],
-                                spacing=2,
+                            micro_label("Top Picks", c["text_dim"], size=11),
+                            ft.Container(expand=True),
+                            ft.IconButton(
+                                icon=ft.Icons.CLOSE_ROUNDED,
+                                icon_size=15,
+                                icon_color=c["text_faint"],
+                                tooltip="Hide Top Picks",
+                                on_click=lambda e: self._toggle_right_panel(),
                             ),
                         ],
-                        spacing=10,
                         vertical_alignment=ft.CrossAxisAlignment.CENTER,
                     ),
-                    padding=_padding_only(left=16, right=16, top=14, bottom=6),
+                    padding=_padding_only(left=14, right=6, top=10, bottom=6),
                 ),
-                ft.Container(self.status_label, padding=_padding_only(left=18, top=2)),
-                ft.Container(
-                    content=ft.Row(
-                        [
-                            micro_label("Top Picks", c["text_dim"], size=12),
-                            ft.Text("top 5", size=10, color=c["text_faint"]),
-                        ],
-                        alignment=ft.MainAxisAlignment.SPACE_BETWEEN,
-                        vertical_alignment=ft.CrossAxisAlignment.CENTER,
-                    ),
-                    padding=_padding_only(left=16, right=16, top=10, bottom=4),
-                ),
+                ft.Divider(height=1, color=c["border"]),
                 ft.Container(
                     content=self.topicks_column,
-                    padding=_padding_only(left=12, right=12),
-                ),
-                ft.Container(
-                    content=ft.Row(
-                        [
-                            micro_label("Recent Activity", c["text_dim"], size=12),
-                            ft.Container(expand=True),
-                            ft.Text("live log", size=10, color=c["text_faint"]),
-                            self.log_clear_btn,
-                        ],
-                        vertical_alignment=ft.CrossAxisAlignment.CENTER,
-                    ),
-                    padding=_padding_only(left=16, right=8, top=10, bottom=4),
-                ),
-                ft.Container(
-                    content=self.log_view,
-                    expand=True,
-                    padding=_padding_only(left=10, right=10, bottom=12),
+                    padding=_padding_only(left=10, right=10, top=8),
                 ),
             ],
             spacing=0,
@@ -1293,8 +1320,9 @@ class LayoutViewMixin:
         return ft.Container(
             content=panel_content,
             width=RIGHT_W,
-            gradient=grad_v(["#0c1310", "#090f0c"]),
+            bgcolor=c["panel_bg"],
             border=ft.Border(left=ft.BorderSide(1, c["border"])),
+            visible=False,
         )
 
     def _make_score_gauge(
@@ -1460,7 +1488,7 @@ class LayoutViewMixin:
         """One compact index readout chip for the hero ticker strip."""
         c = self.theme_colors
         up = q["change"] >= 0
-        move_color = c["green"] if up else c["red"]
+        move_color = "#6ee7b7" if up else "#fca5a5"
         return ft.Container(
             content=ft.Row(
                 [
@@ -1486,9 +1514,9 @@ class LayoutViewMixin:
                 spacing=7,
                 vertical_alignment=ft.CrossAxisAlignment.BASELINE,
             ),
-            bgcolor=ft.Colors.with_opacity(0.14, move_color),
-            border_radius=RADIUS_MD,
-            border=_border_all(1, ft.Colors.with_opacity(0.35, move_color)),
+            bgcolor=c["card2"],
+            border_radius=RADIUS_SM,
+            border=_border_all(1, c["border"]),
             padding=_padding_only(left=14, right=14, top=7, bottom=7),
             tooltip=f"{q['label']} · day change",
         )

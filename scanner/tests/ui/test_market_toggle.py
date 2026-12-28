@@ -166,7 +166,7 @@ def test_us_detail_hides_institutional_card_and_market_lens_buttons(monkeypatch)
     panel = app._build_detail_panel(_detail_row(), app.theme_colors)
     texts = _texts(panel)
     assert "Institutional Positioning" not in texts
-    assert "Why this trade?" in texts
+    assert "WHY THIS TRADE" in texts
 
     calls = []
     app._extra_loading = False

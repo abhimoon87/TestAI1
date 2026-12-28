@@ -127,7 +127,7 @@ def test_apply_tier_auto_collapses_and_restores_panes():
 
     app._apply_width_tier(TIER_WIDE)
     assert app.sidebar.width == SIDE_W
-    assert app.right_panel.visible is True
+    assert app.right_panel.visible is False
     assert app._sidebar_collapsed is False
 
 
@@ -138,6 +138,19 @@ def test_compact_keeps_pinned_right_panel():
 
     app._apply_width_tier(TIER_COMPACT)
     assert app.right_panel.visible is True
+
+
+def test_apply_tier_preserves_open_detail_view():
+    app = make_app()
+    app._detail_ticker = "HII"
+    shown = []
+    app._show_stock_detail = shown.append
+    app._render_current_page = lambda: (_ for _ in ()).throw(
+        AssertionError("should not overwrite open detail view")
+    )
+
+    app._apply_width_tier(TIER_COMPACT)
+    assert shown == ["HII"]
 
 
 def test_manual_sidebar_collapse_survives_tier_cycle():

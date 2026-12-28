@@ -258,3 +258,90 @@ class TestDetailChartAndOpenBar:
         assert app._chart_dfs == {}
         assert app._chart_attempted == set()
         assert app.open_watchlist_btn.content.controls[0].value == "Open WatchList"
+
+    def test_bulk_bar_and_palette_ticker_jump(self):
+        app = _make_app()
+        app.results = [_row("TKO"), _row("HII")]
+        app.bulk_bar = ft.Container(visible=False)
+        app.bulk_bar_label = ft.Text("0 selected")
+        app._toggle_watchlist_ticker("HII", True)
+        assert app.bulk_bar.visible is True
+        assert app.bulk_bar_label.value == "1 selected"
+        app._clear_watchlist_selection()
+        assert app.bulk_bar.visible is False
+        assert app._watchlist_selected == set()
+
+        ids = [a.action_id for a in app._palette_actions()]
+        assert "ticker-HII" in ids
+        assert "ticker-TKO" in ids
+
+    def test_toast_is_floating_compact(self):
+        app = _make_app()
+        app._toast("Hello", "warning")
+        bar = app.page.shown[-1]
+        assert isinstance(bar, ft.SnackBar)
+        assert bar.behavior == ft.SnackBarBehavior.FLOATING
+        assert bar.width == 380
+        assert bar.show_close_icon is True
+
+    def test_detail_chart_size_scales_with_viewport_and_drawer(self):
+        app = _make_app()
+        app.results = [_row("A"), _row("B")]
+        app.page.width = 1920
+        app.page.height = 1040
+        app.right_panel = ft.Container(visible=False)
+        w_closed, h_closed = app._detail_chart_size()
+        app.right_panel.visible = True
+        w_open, h_open = app._detail_chart_size()
+        assert w_closed > w_open >= 520
+        assert h_closed == h_open >= 500
+
+    def test_detail_watchlist_checkbox_syncs_selection(self):
+        app = _make_app()
+        app.results = [_row("HII")]
+        app._start_chart_load = lambda t: None
+        app._start_institutional_load = lambda t: None
+        app._show_stock_detail("HII")
+        cb = app._detail_watchlist_cb
+        assert isinstance(cb, ft.Checkbox)
+        assert cb.label == "Add to WatchList"
+        assert cb.value is False
+        cb.value = True
+        cb.on_change(None)
+        assert "HII" in app._watchlist_selected
+        app._kb_toggle_watchlist()
+        assert "HII" not in app._watchlist_selected
+        assert cb.value is False
+        cb.value = True
+        cb.on_change(None)
+        app._clear_watchlist_selection()
+        assert app._watchlist_selected == set()
+        assert cb.value is False
+
+    def test_kb_guards_and_detail_navigation_and_rail_width(self):
+        app = _make_app()
+        app.all_results = [_row("AAA"), _row("BBB")]
+        app.results = list(app.all_results)
+        app._start_chart_load = lambda t: None
+        app._start_institutional_load = lambda t: None
+        app._sorted_visible = lambda: list(app.all_results)
+        app._show_stock_detail("AAA")
+        assert app._kb_ticker == "AAA"
+
+        # Space ignored while an input has focus
+        app._input_focused = True
+        app._kb_toggle_watchlist()
+        assert "AAA" not in app._watchlist_selected
+        app._input_focused = False
+
+        # j/k steps cleanly inside Stock Details
+        app._kb_move(1)
+        assert app._detail_ticker == "BBB"
+
+        # Chart widens by 168px when filter hides the RESULTS rail
+        app.page.width = 1600
+        app.right_panel = ft.Container(visible=False)
+        w_multi, _ = app._detail_chart_size()
+        app._sorted_visible = lambda: [app.all_results[0]]
+        w_single, _ = app._detail_chart_size()
+        assert w_single - w_multi == 168

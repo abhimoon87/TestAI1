@@ -302,7 +302,7 @@ def open_chart(
     base_url: str,
     symbol: str,
     timeframe: str = "D",
-    timeout: float = 1.5,
+    timeout: float = 3.0,
 ) -> tuple[bool, str]:
     """Ask a running local OpenBar instance to switch to ``symbol``/``timeframe``."""
     base = str(base_url or "").strip().rstrip("/")
@@ -366,6 +366,8 @@ def open_or_launch_chart(
         if state is not None:
             ok, msg = open_chart(base, sym, timeframe)
             if not ok:
+                if "not running" in msg:
+                    return False, f"OpenBar did not respond to chart switch for {sym}"
                 return ok, msg
             inds = state.get("indicators") or []
             if MA_INDICATOR_KIND in inds:
